@@ -308,22 +308,25 @@ fn fit_channel_bass_and_refine(
 
     while filters.len() < max_total {
         let cur = response_db(&filters, freqs);
-        // Find largest weighted residual in the modal bass band (bias cuts 1.6x over boosts).
+        // Find largest weighted eligible residual in the modal bass band (bias cuts 1.6x over boosts).
         let best = freqs
             .iter()
             .enumerate()
             .filter(|&(_, &f)| f >= bass_lo && f <= bass_hi)
-            .map(|(i, _)| {
+            .filter_map(|(i, &f)| {
                 let r = target_g[i] - cur[i];
+                if r > 0.0 && f < target.low_hz * 1.5 {
+                    return None;
+                }
+                let threshold = if r < 0.0 { 1.1 } else { 1.6 };
+                if r.abs() < threshold {
+                    return None;
+                }
                 let score = if r < 0.0 { -r * 1.6 } else { r } * active_weights[i];
-                (i, r, score)
+                Some((i, r, score))
             })
             .max_by(|a, b| a.2.total_cmp(&b.2));
         let Some((idx, resid, _)) = best else { break };
-        let threshold = if resid < 0.0 { 1.1 } else { 1.6 };
-        if resid.abs() < threshold {
-            break;
-        }
         let f0 = freqs[idx];
         // Estimate half-amplitude width around `idx` to seed Q cleanly.
         let half = resid.abs() * 0.5;
@@ -346,9 +349,6 @@ fn fit_channel_bass_and_refine(
         let mut q0 = b.sqrt() / (b - 1.0);
         let mut g0 = resid;
         if g0 > 0.0 {
-            if f0 < target.low_hz * 1.5 {
-                break;
-            }
             q0 = q0.clamp(0.5, BOOST_Q_MAX);
             g0 = g0.min(IDEAL_MAX_BOOST_DB);
         } else {
@@ -415,14 +415,14 @@ fn lm_refine(
         return;
     }
     let n_params = active * 3;
-    let n_pts = freqs.len();
     let mut lambda = 1e-2_f64;
 
     let mut cur_eq = response_db(filters, freqs);
     let mut cur_res = residuals(&cur_eq, target_g, weights, pos_errs);
+    let n_res = cur_res.len();
     let mut cur_cost: f64 = cur_res.iter().map(|r| r * r).sum();
 
-    let mut jac = vec![0.0_f64; n_pts * n_params];
+    let mut jac = vec![0.0_f64; n_res * n_params];
     let mut jtj = vec![0.0_f64; n_params * n_params];
     let mut jtr = vec![0.0_f64; n_params];
     let mut trial = filters.to_vec();
@@ -452,7 +452,7 @@ fn lm_refine(
                 };
                 let col = a * 3 + p;
                 if actual_step.abs() < 1e-6 {
-                    for i in 0..n_pts {
+                    for i in 0..n_res {
                         jac[i * n_params + col] = 0.0;
                     }
                     continue;
@@ -466,7 +466,7 @@ fn lm_refine(
                     .collect();
                 let pert_res = residuals(&pert_eq, target_g, weights, pos_errs);
                 let inv = 1.0 / actual_step;
-                for i in 0..n_pts {
+                for i in 0..n_res {
                     jac[i * n_params + col] = (pert_res[i] - cur_res[i]) * inv;
                 }
             }
@@ -477,7 +477,7 @@ fn lm_refine(
         // Assemble J^T J and -J^T r.
         jtj.fill(0.0);
         jtr.fill(0.0);
-        for i in 0..n_pts {
+        for i in 0..n_res {
             let row = &jac[i * n_params..(i + 1) * n_params];
             let ri = cur_res[i];
             for c1 in 0..n_params {
@@ -538,33 +538,49 @@ fn lm_refine(
     }
 }
 
-/// Weighted residuals combining target matching and a joint multi-position peak guard
-/// (penalising any filter that pushes any single mic position above +2.0 dB over target).
+/// Weighted residuals separated into independent squared terms:
+/// 1. target-matching error (1 row per frequency),
+/// 2. continuous multi-position excess-peak guard when `pos_errs` is non-empty (1 row per frequency),
+/// 3. combined boost-cap penalty above [`IDEAL_MAX_BOOST_DB`] (1 row per frequency).
+///
+/// Keeping guard and cap penalties in their own rows ensures they always add non-negative cost
+/// and never cancel a negative target-matching residual.
 fn residuals(eq: &[f64], target_g: &[f64], weights: &[f64], pos_errs: &[Vec<f64>]) -> Vec<f64> {
-    let mut out = Vec::with_capacity(eq.len());
-    for i in 0..eq.len() {
+    let n = eq.len();
+    let rows = n * if pos_errs.is_empty() { 2 } else { 3 };
+    let mut out = Vec::with_capacity(rows);
+
+    // 1. Target-matching residuals.
+    for i in 0..n {
         let mut r = (eq[i] - target_g[i]) * weights[i].sqrt();
         // Penalise under-cutting peaks slightly more than small dips.
         if eq[i] > target_g[i] && target_g[i] < 0.0 {
             r *= 1.35;
         }
-        // Joint multi-position guard: if adding boost pushes ANY individual position > +2 dB
-        // above target, add a smooth excess-peak penalty.
-        if eq[i] > 0.0 && !pos_errs.is_empty() {
-            let worst_pos = pos_errs
-                .iter()
-                .map(|pe| pe[i] + eq[i] - 2.0)
-                .fold(0.0_f64, f64::max);
-            if worst_pos > 0.0 {
-                r += worst_pos * 1.5;
-            }
-        }
-        // Combined boost cap penalty above IDEAL_MAX_BOOST_DB.
-        if eq[i] > IDEAL_MAX_BOOST_DB {
-            r += (eq[i] - IDEAL_MAX_BOOST_DB) * 15.0;
-        }
         out.push(r);
     }
+
+    // 2. Continuous multi-position peak guard: penalise only the *additional* excursion above
+    //    +2.0 dB created by positive EQ boost, so the term is 0 at eq <= 0 and continuous at 0.
+    if !pos_errs.is_empty() {
+        for (i, &g) in eq.iter().enumerate() {
+            let worst_raw = pos_errs
+                .iter()
+                .map(|pe| pe[i] - 2.0)
+                .fold(0.0_f64, f64::max);
+            let worst_new = pos_errs
+                .iter()
+                .map(|pe| pe[i] + g - 2.0)
+                .fold(0.0_f64, f64::max);
+            out.push((worst_new - worst_raw).max(0.0) * 1.5);
+        }
+    }
+
+    // 3. Combined boost-cap penalty above IDEAL_MAX_BOOST_DB.
+    for &g in eq {
+        out.push((g - IDEAL_MAX_BOOST_DB).max(0.0) * 15.0);
+    }
+
     out
 }
 
@@ -794,5 +810,70 @@ mod tests {
             / 400.0)
             .sqrt();
         assert!(err_rms < 0.6, "treble fit RMS too high: {err_rms:.2} dB");
+    }
+
+    #[test]
+    fn multi_position_guard_is_continuous_and_never_cancels_target_error() {
+        let cost = |eq: f64, target_g: f64, pos_errs: &[Vec<f64>]| -> f64 {
+            residuals(&[eq], &[target_g], &[1.0], pos_errs)
+                .iter()
+                .map(|r| r * r)
+                .sum()
+        };
+        // Position already at +2.0 dB over target while mean wants +3.0 dB boost.
+        // At eq = +1.0 dB, target error is -2.0 dB and guard adds +1.5; separate rows MUST
+        // strictly increase total cost rather than cancelling the negative target error.
+        let pos_2 = vec![vec![2.0]];
+        let without_guard = cost(1.0, 3.0, &[]);
+        let with_guard = cost(1.0, 3.0, &pos_2);
+        assert!(
+            with_guard > without_guard + 2.0,
+            "guard must strictly increase cost: with={with_guard:.3}, without={without_guard:.3}"
+        );
+
+        // Position already +5.0 dB above target: cost must be continuous across eq = 0
+        // (no jump when crossing from 0 to +eps).
+        let pos_5 = vec![vec![5.0]];
+        let at_zero = cost(0.0, 0.0, &pos_5);
+        let at_eps = cost(1e-3, 0.0, &pos_5);
+        assert!(at_zero.abs() < 1e-12, "cost at zero should be 0: {at_zero}");
+        assert!(
+            at_eps < 1e-4 && at_eps > 0.0,
+            "guard jumped discontinuously at eq = 0: {at_eps}"
+        );
+    }
+
+    #[test]
+    fn ineligible_low_end_dip_does_not_block_higher_bass_cut() {
+        let freqs = crate::dsp::spectrum::grid();
+        let target = Target {
+            reference_db: 75.0,
+            tilt_db_per_oct: -0.5,
+            low_hz: 60.0,
+            high_hz: 20_000.0,
+            roll_off: Vec::new(),
+        };
+        // Large ineligible positive residual at 75 Hz (< 1.5 * 60 = 90 Hz) plus a real -6 dB
+        // modal peak needing a cut at 140 Hz.
+        let target_g: Vec<f64> = freqs
+            .iter()
+            .map(|&f| {
+                let dip = 8.0 * (-((f / 75.0).log2() / 0.12).powi(2)).exp();
+                let peak = -6.0 * (-((f / 140.0).log2() / 0.10).powi(2)).exp();
+                dip + peak
+            })
+            .collect();
+        let weights = vec![1.0; freqs.len()];
+        let flt = fit_channel_bass_and_refine(&freqs, &target_g, &weights, &[], &target, &[], 8);
+        assert!(
+            flt.iter()
+                .any(|f| f.gain < -3.0 && (f.freq / 140.0).log2().abs() < 0.2),
+            "expected a cut near 140 Hz despite ineligible 75 Hz dip, got {flt:?}"
+        );
+        assert!(
+            flt.iter()
+                .all(|f| !(f.gain > 0.0 && f.freq < target.low_hz * 1.5 - 1e-6)),
+            "must not place positive boost below 1.5 * low_hz, got {flt:?}"
+        );
     }
 }
