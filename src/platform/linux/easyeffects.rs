@@ -135,16 +135,26 @@ pub struct Before {
     pub autoload: Option<AutoloadBackup>,
 }
 
-/// Rolls EasyEffects back to `before`: the autoload file as it was, the preset it had
-/// loaded, its bypass. Returns what was done, for the user.
+/// Reloads an existing EasyEffects output preset by name and disables global bypass.
 ///
 /// # Errors
 ///
-/// Fails if the autoload file cannot be put back or EasyEffects rejects the preset.
-pub fn undo(before: &Before, applied: &Applied) -> Result<String> {
-    if let Some(autoload) = &before.autoload {
-        restore_autoload(autoload, &applied.backup_dir)?;
+/// Fails if EasyEffects rejects the preset or bypass cannot be cleared.
+pub fn reload_preset(name: &str) -> Result<()> {
+    let out = cli(&["-l", name])?;
+    if out.contains("does not exist") {
+        bail!("EasyEffects did not find the preset {name}");
     }
+    set_bypass(false)
+}
+
+/// Restores EasyEffects' previously loaded preset and global bypass from `before` (leaving
+/// autoload untouched).
+///
+/// # Errors
+///
+/// Fails if EasyEffects rejects the preset or bypass cannot be restored.
+pub fn restore_preset_and_bypass(before: &Before) -> Result<String> {
     let loaded = match &before.preset {
         Some(name) => {
             let out = cli(&["-l", name])?;
@@ -164,6 +174,20 @@ pub fn undo(before: &Before, applied: &Applied) -> Result<String> {
     {
         set_bypass(on)?;
     }
+    Ok(loaded)
+}
+
+/// Rolls EasyEffects back to `before`: the autoload file as it was, the preset it had
+/// loaded, its bypass. Returns what was done, for the user.
+///
+/// # Errors
+///
+/// Fails if the autoload file cannot be put back or EasyEffects rejects the preset.
+pub fn undo(before: &Before, applied: &Applied) -> Result<String> {
+    if let Some(autoload) = &before.autoload {
+        restore_autoload(autoload, &applied.backup_dir)?;
+    }
+    let loaded = restore_preset_and_bypass(before)?;
     Ok(format!(
         "EasyEffects is back to how it was: {loaded}. {} stays in its presets, to load \
          again any time.",
@@ -315,7 +339,8 @@ pub fn write_named_preset(eq: &EqSet, name: &str) -> Result<PathBuf> {
         let irs_dir = data_dir().join("irs");
         fs::create_dir_all(&irs_dir).with_context(|| format!("creating {}", irs_dir.display()))?;
         let irs_path = irs_dir.join(format!("{name}.irs"));
-        write_stereo_irs(&irs_path, &stereo)?;
+        let bytes = crate::session::encode_stereo_wav(&stereo)?;
+        fs::write(&irs_path, bytes).with_context(|| format!("writing {}", irs_path.display()))?;
         easyeffects_convolver_preset(name)
     } else {
         easyeffects_preset(eq)
@@ -325,21 +350,20 @@ pub fn write_named_preset(eq: &EqSet, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn write_stereo_irs(path: &Path, channels: &[Vec<f32>; 2]) -> Result<()> {
-    let spec = hound::WavSpec {
-        channels: 2,
-        sample_rate: crate::dsp::SAMPLE_RATE,
-        bits_per_sample: 32,
-        sample_format: hound::SampleFormat::Float,
-    };
-    let mut bytes = std::io::Cursor::new(Vec::new());
-    let mut w = hound::WavWriter::new(&mut bytes, spec)?;
-    for (&l, &r) in channels[0].iter().zip(&channels[1]) {
-        w.write_sample(l)?;
-        w.write_sample(r)?;
+/// Copies EasyEffects' live `db/` into `<backup_parent>/easyeffects-backup` once per session.
+fn ensure_backup_dir(backup_parent: &Path) -> Result<PathBuf> {
+    let backup_dir = backup_parent.join("easyeffects-backup");
+    let db = config_dir().join("db");
+    // Applying again in the same session must keep the backup of the settings from
+    // before the first apply, not replace it with our own preset.
+    if !backup_dir.exists() {
+        if db.is_dir() {
+            copy_dir(&db, &backup_dir.join("db"))?;
+        } else {
+            fs::create_dir_all(&backup_dir)?;
+        }
     }
-    w.finalize()?;
-    fs::write(path, bytes.into_inner()).with_context(|| format!("writing {}", path.display()))
+    Ok(backup_dir)
 }
 
 /// Backs up the live settings, writes the preset, loads it and turns bypass off. With an
@@ -357,26 +381,12 @@ pub fn apply(
     autoload: Option<&AutoloadTarget>,
     existing_autoload: Option<&AutoloadBackup>,
 ) -> Result<(Applied, Option<AutoloadBackup>)> {
-    let backup_dir = backup_parent.join("easyeffects-backup");
-    let db = config_dir().join("db");
-    // Applying again in the same session must keep the backup of the settings from
-    // before the first apply, not replace it with our own preset.
-    if !backup_dir.exists() {
-        if db.is_dir() {
-            copy_dir(&db, &backup_dir.join("db"))?;
-        } else {
-            fs::create_dir_all(&backup_dir)?;
-        }
-    }
+    let backup_dir = ensure_backup_dir(backup_parent)?;
     let dir = data_dir().join("output");
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let (name, _path) = next_preset_path(&dir, chrono::Local::now().date_naive());
     let path = write_named_preset(eq, &name)?;
-    let out = cli(&["-l", &name])?;
-    if out.contains("does not exist") {
-        bail!("EasyEffects did not find the preset {name}");
-    }
-    set_bypass(false)?;
+    reload_preset(&name)?;
     let (autoload, file) = match autoload {
         Some(target) => {
             let dir = data_dir().join("autoload/output");
@@ -401,21 +411,9 @@ pub fn apply(
 ///
 /// Fails if backup, preset write, or EasyEffects CLI loading fails.
 pub fn load_temporary(eq: &EqSet, name: &str, backup_parent: &Path) -> Result<Applied> {
-    let backup_dir = backup_parent.join("easyeffects-backup");
-    let db = config_dir().join("db");
-    if !backup_dir.exists() {
-        if db.is_dir() {
-            copy_dir(&db, &backup_dir.join("db"))?;
-        } else {
-            fs::create_dir_all(&backup_dir)?;
-        }
-    }
+    let backup_dir = ensure_backup_dir(backup_parent)?;
     let path = write_named_preset(eq, name)?;
-    let out = cli(&["-l", name])?;
-    if out.contains("does not exist") {
-        bail!("EasyEffects did not find the preset {name}");
-    }
-    set_bypass(false)?;
+    reload_preset(name)?;
     Ok(Applied {
         preset_name: name.to_owned(),
         preset_path: path,

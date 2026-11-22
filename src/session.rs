@@ -172,13 +172,12 @@ impl Session {
     }
 }
 
-/// Writes stereo 32-bit float WAV (interleaved `[left, right]`) at the app sample rate.
-/// Used for FIR convolution impulse responses (`.irs` / `.wav`).
+/// Encodes stereo 32-bit float WAV bytes (interleaved `[left, right]`) at the app sample rate.
 ///
 /// # Errors
 ///
-/// Fails on I/O errors or mismatched channel lengths.
-pub fn write_stereo_wav(path: &Path, channels: &[Vec<f32>; 2]) -> Result<()> {
+/// Fails on mismatched channel lengths or WAV encoding errors.
+pub fn encode_stereo_wav(channels: &[Vec<f32>; 2]) -> Result<Vec<u8>> {
     if channels[0].len() != channels[1].len() {
         bail!(
             "stereo WAV channels have different lengths ({} vs {})",
@@ -199,7 +198,18 @@ pub fn write_stereo_wav(path: &Path, channels: &[Vec<f32>; 2]) -> Result<()> {
         w.write_sample(r)?;
     }
     w.finalize()?;
-    fs::write(path, bytes.into_inner()).with_context(|| format!("writing {}", path.display()))
+    Ok(bytes.into_inner())
+}
+
+/// Writes stereo 32-bit float WAV (interleaved `[left, right]`) at the app sample rate.
+/// Used for FIR convolution impulse responses (`.irs` / `.wav`).
+///
+/// # Errors
+///
+/// Fails on I/O errors or mismatched channel lengths.
+pub fn write_stereo_wav(path: &Path, channels: &[Vec<f32>; 2]) -> Result<()> {
+    let bytes = encode_stereo_wav(channels)?;
+    fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))
 }
 
 /// Writes mono 32-bit float WAV at the app sample rate.

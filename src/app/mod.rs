@@ -164,7 +164,7 @@ pub enum BenchmarkState {
         index: usize,
         results: Vec<crate::eq::compare::MethodScore>,
         /// Preset installed before the benchmark started (if any), to reload when finished.
-        restore_design: Option<Box<Design>>,
+        restore_applied: Option<Applied>,
         /// Handle returned by the temporary load, used for rollback when no preset was installed.
         temp_applied: Option<Applied>,
     },
@@ -362,9 +362,11 @@ impl Shown {
 }
 
 impl Drop for App {
-    /// A bypass still under way finishes first, so what it changes is registered before the
-    /// system is restored.
+    /// Stops any active benchmark sweep and restores the EQ host, and waits for an in-flight
+    /// bypass to finish so its undo step is registered before the system is restored.
     fn drop(&mut self) {
+        self.measure.cancel();
+        self.abort_benchmark_if_running();
         if let Some(job) = self.eq_bypass_job.take() {
             let _ = crate::background::wait(&job);
         }
@@ -683,6 +685,8 @@ impl App {
     pub fn handle_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             if matches!(key.code, KeyCode::Char('c' | 'C')) {
+                self.measure.cancel();
+                self.abort_benchmark_if_running();
                 self.quit = true;
             }
             return;
@@ -734,6 +738,8 @@ impl App {
                 return;
             }
             KeyCode::Char('q') => {
+                self.measure.cancel();
+                self.abort_benchmark_if_running();
                 self.quit = true;
                 return;
             }

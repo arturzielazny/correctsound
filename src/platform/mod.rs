@@ -227,6 +227,14 @@ pub trait System: Send {
         backup_parent: &Path,
     ) -> Result<Applied>;
 
+    /// Reloads a previously installed preset without creating a new preset file or touching
+    /// autoload (used to restore the active preset after a temporary benchmark).
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is no EQ host or the preset cannot be loaded.
+    fn reload_preset(&mut self, applied: &Applied) -> Result<()>;
+
     /// Rolls the EQ host back to how it was before the first [`Self::apply_eq`] since the
     /// app started (or since the last roll-back), which returned `applied`: the settings
     /// it had loaded, and what it loaded automatically for the output. The installed EQ
@@ -334,6 +342,10 @@ impl System for Unsupported {
         _name: &str,
         _backup_parent: &Path,
     ) -> Result<Applied> {
+        unsupported()
+    }
+
+    fn reload_preset(&mut self, _applied: &Applied) -> Result<()> {
         unsupported()
     }
 

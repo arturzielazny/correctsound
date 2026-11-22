@@ -23,6 +23,9 @@ pub struct SimSystem {
     original_bypass: Option<bool>,
     /// The EQ host as it was before the first apply (its EQ and bypass), for a roll-back.
     before_apply: Option<(Option<EqSet>, bool)>,
+    /// The EQ most recently installed by [`Self::apply_eq`], so [`Self::reload_preset`] can
+    /// restore it after a temporary benchmark without creating a new preset.
+    installed_eq: Option<(String, EqSet)>,
 }
 
 impl SimSystem {
@@ -35,6 +38,7 @@ impl SimSystem {
             bypass: false,
             original_bypass: None,
             before_apply: None,
+            installed_eq: None,
         }
     }
 
@@ -165,13 +169,15 @@ impl System for SimSystem {
         }
         self.lock().eq = Some(eq.clone());
         self.bypass = false;
+        let preset_name = "CorrectSound (simulated)".to_owned();
+        self.installed_eq = Some((preset_name.clone(), eq.clone()));
         let path = backup_parent.join("CorrectSound.json");
         crate::files::write(
             &path,
             serde_json::to_string_pretty(&crate::eq::export::easyeffects_preset(eq))?,
         )?;
         Ok(Applied {
-            preset_name: "CorrectSound (simulated)".into(),
+            preset_name,
             preset_path: path,
             backup_dir: backup_parent.join("easyeffects-backup (simulated, nothing changed)"),
             autoload: Some(sink.description.clone()),
@@ -179,16 +185,13 @@ impl System for SimSystem {
     }
 
     fn save_named_preset(&mut self, eq: &EqSet, name: &str) -> Result<std::path::PathBuf> {
-        let dir = crate::paths::data_dir().join("sim-presets");
-        crate::files::create_dir_all(&dir)?;
-        let path = dir.join(format!("{name}.json"));
-        let val = if eq.is_fir() {
-            crate::eq::export::easyeffects_convolver_preset(name)
+        let mut st = self.lock();
+        if let Some(slot) = st.saved_presets.iter_mut().find(|(n, _)| n == name) {
+            slot.1 = eq.clone();
         } else {
-            crate::eq::export::easyeffects_preset(eq)
-        };
-        crate::files::write(&path, serde_json::to_string_pretty(&val)?)?;
-        Ok(path)
+            st.saved_presets.push((name.to_owned(), eq.clone()));
+        }
+        Ok(std::path::PathBuf::from(format!("{name}.json (simulated)")))
     }
 
     fn load_temporary_eq(
@@ -212,10 +215,25 @@ impl System for SimSystem {
         })
     }
 
+    fn reload_preset(&mut self, applied: &Applied) -> Result<()> {
+        if let Some((name, eq)) = &self.installed_eq
+            && name == &applied.preset_name
+        {
+            self.lock().eq = Some(eq.clone());
+            self.bypass = false;
+            return Ok(());
+        }
+        anyhow::bail!(
+            "simulated preset {} was not installed to reload",
+            applied.preset_name
+        )
+    }
+
     fn undo_eq(&mut self, applied: &Applied) -> Result<String> {
         let Some((eq, bypass)) = self.before_apply.take() else {
             anyhow::bail!("nothing has been installed to roll back");
         };
+        self.installed_eq = None;
         let had_eq = eq.is_some();
         self.lock().eq = eq;
         self.bypass = bypass;

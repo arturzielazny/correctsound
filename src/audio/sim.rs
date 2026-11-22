@@ -177,6 +177,8 @@ pub struct SimState {
     pub default_output: Option<String>,
     /// Streams started so far: each gets its own noise, the same on every run.
     pub streams: u64,
+    /// Named comparison presets exported into the simulated EQ host (`save_named_preset`).
+    pub saved_presets: Vec<(String, EqSet)>,
 }
 
 impl Default for SimState {
@@ -190,6 +192,7 @@ impl Default for SimState {
             other_outputs: Vec::new(),
             default_output: None,
             streams: 0,
+            saved_presets: Vec::new(),
         }
     }
 }

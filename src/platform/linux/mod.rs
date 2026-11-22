@@ -54,6 +54,21 @@ impl Linux {
     fn pipewire_volume(sink: &Device) -> Result<(f64, bool)> {
         pipewire::volume(&sink.id)
     }
+
+    fn take_or_capture_before(&mut self) -> Result<easyeffects::Before> {
+        if let Some(before) = self.before_apply.take() {
+            return Ok(before);
+        }
+        let original_bypass = *self.original_bypass.lock().expect("bypass lock poisoned");
+        Ok(easyeffects::Before {
+            preset: easyeffects::last_output_preset(),
+            bypass: match original_bypass {
+                Some(b) => Some(b),
+                None => easyeffects::bypass()?,
+            },
+            autoload: None,
+        })
+    }
 }
 
 impl System for Linux {
@@ -282,18 +297,7 @@ impl System for Linux {
                 description: sink.description.clone(),
                 route,
             });
-        let original_bypass = *self.original_bypass.lock().expect("bypass lock poisoned");
-        let before = match self.before_apply.take() {
-            Some(before) => before,
-            None => easyeffects::Before {
-                preset: easyeffects::last_output_preset(),
-                bypass: match original_bypass {
-                    Some(b) => Some(b),
-                    None => easyeffects::bypass()?,
-                },
-                autoload: None,
-            },
-        };
+        let before = self.take_or_capture_before()?;
         let (applied, file) = match easyeffects::apply(
             eq,
             backup_parent,
@@ -313,6 +317,7 @@ impl System for Linux {
         // EasyEffects is now active with the installed EQ; exit must not override its
         // bypass state or undo a later rollback.
         crate::restore::forget("easyeffects-bypass");
+        crate::restore::forget("easyeffects-temp");
         Ok(applied)
     }
 
@@ -326,27 +331,35 @@ impl System for Linux {
         name: &str,
         backup_parent: &Path,
     ) -> Result<Applied> {
-        let original_bypass = *self.original_bypass.lock().expect("bypass lock poisoned");
-        let before = match self.before_apply.take() {
-            Some(before) => before,
-            None => easyeffects::Before {
-                preset: easyeffects::last_output_preset(),
-                bypass: match original_bypass {
-                    Some(b) => Some(b),
-                    None => easyeffects::bypass()?,
-                },
-                autoload: None,
+        let before = self.take_or_capture_before()?;
+        // Register an exit/panic/signal restore step before touching EasyEffects so a
+        // mid-benchmark exit never leaves EasyEffects stranded on a temporary preset.
+        let restore_before = before.clone();
+        let registered = crate::restore::register(
+            "easyeffects-temp",
+            "EasyEffects is back to its previous preset after the benchmark.",
+            move || {
+                let _ = easyeffects::restore_preset_and_bypass(&restore_before);
             },
-        };
+        );
         let applied = match easyeffects::load_temporary(eq, name, backup_parent) {
             Ok(done) => done,
             Err(e) => {
+                if registered {
+                    crate::restore::forget("easyeffects-temp");
+                }
                 self.before_apply = Some(before);
                 return Err(e);
             }
         };
         self.before_apply = Some(before);
         Ok(applied)
+    }
+
+    fn reload_preset(&mut self, applied: &Applied) -> Result<()> {
+        easyeffects::reload_preset(&applied.preset_name)?;
+        crate::restore::forget("easyeffects-temp");
+        Ok(())
     }
 
     fn undo_eq(&mut self, applied: &Applied) -> Result<String> {
@@ -356,6 +369,7 @@ impl System for Linux {
         let done = easyeffects::undo(&before, applied)
             .inspect_err(|_| self.before_apply = Some(before))?;
         crate::restore::forget("easyeffects-bypass");
+        crate::restore::forget("easyeffects-temp");
         Ok(done)
     }
 }

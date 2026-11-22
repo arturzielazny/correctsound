@@ -33,23 +33,38 @@ pub(super) fn save(frame: &mut Frame<'_>, area: Rect, app: &App, gfx: &mut Graph
             .iter()
             .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
             .collect();
+        let is_fir = app.design.as_ref().is_some_and(|d| d.eq.is_fir());
         lines.push(Line::from(ok(&format!("Saved {}", names.join(", ")))));
         lines.push(Line::from(format!("    in {}", crate::paths::tilde(&dir))));
-        lines.push(Line::from(
-            "    left.txt / right.txt are Equalizer APO files; CorrectSound.json is an EasyEffects preset; report.txt lists the filters.",
-        ));
+        lines.push(Line::from(if is_fir {
+            "    CorrectSound.irs is a stereo impulse response; CorrectSound.json is an EasyEffects \
+             convolver preset (for manual loading, copy CorrectSound.irs into EasyEffects' irs/ \
+             folder — a/p/b copy it automatically); report.txt describes the filter."
+        } else {
+            "    left.txt / right.txt are Equalizer APO files; CorrectSound.json is an EasyEffects \
+             preset; report.txt lists the filters."
+        }));
     }
     lines.push(Line::from(""));
     let host = app.eq_host_name();
     if app.can_apply() || s.applied().is_some() {
         steps(app, host, &mut lines);
     } else {
+        let is_fir = app.design.as_ref().is_some_and(|d| d.eq.is_fir());
         lines.push(Line::from(
             match app.devices.as_ref().and_then(|d| d.eq_host.as_ref()) {
+                Some(h) if is_fir => format!(
+                    "{} is not running: copy CorrectSound.irs into its irs/ folder and load \
+                     CorrectSound.json by hand.",
+                    h.name
+                ),
                 Some(h) => format!(
                     "{} is not running: load left.txt / right.txt into its equalizer by hand, one per channel.",
                     h.name
                 ),
+                None if is_fir => "No EQ program to load it into here: load CorrectSound.irs into \
+                                   your stereo convolver by hand."
+                    .to_owned(),
                 None => "No EQ program to load it into here: load left.txt / right.txt into your \
                          equalizer by hand, one per channel."
                     .to_owned(),
@@ -166,11 +181,17 @@ fn steps(app: &App, host: &str, lines: &mut Vec<Line<'static>>) {
     }
     match &s.benchmark {
         BenchmarkState::Idle => {
+            let where_mic = if app.measure.positions[0].len() > 1 {
+                "put the mic back where the first measurement was; "
+            } else {
+                "keep the mic where it is; "
+            };
             lines.push(step(
                 "·",
                 "b",
                 &format!(
-                    "benchmark all methods: measure each through {host} with the mic and show a summary"
+                    "benchmark all methods: {where_mic}measure each through {host} with the mic \
+                     and show a summary"
                 ),
                 !app.measure.running(),
             ));

@@ -104,6 +104,12 @@ fn save_screen_exports_presets_and_benchmarks_all_methods() {
         app.save.error
     );
     assert!(app.save.applied().is_none());
+    let sim = app.sim_state().expect("sim state");
+    {
+        let st = sim.lock().expect("lock");
+        assert_eq!(st.saved_presets.len(), CorrectionMethod::ALL.len());
+        assert!(st.eq.is_none());
+    }
 
     // Run full multi-method verification benchmark through the simulator.
     press(&mut app, KeyCode::Char('b'));
@@ -116,6 +122,11 @@ fn save_screen_exports_presets_and_benchmarks_all_methods() {
     tick_until(&mut app, "benchmark all", Duration::from_secs(60), |a| {
         matches!(a.save.benchmark, BenchmarkState::Done { .. })
     });
+    assert!(app.save.error.is_none(), "{:?}", app.save.error);
+    assert!(
+        sim.lock().expect("lock").eq.is_none(),
+        "benchmark without an installed preset must restore the EQ host to empty"
+    );
 
     let BenchmarkState::Done {
         raw,
@@ -146,5 +157,31 @@ fn save_screen_exports_presets_and_benchmarks_all_methods() {
     }
     let screen = render(&app);
     assert!(screen.contains("Benchmark complete"), "{screen}");
+
+    // Installing a preset, starting a benchmark, and aborting mid-run with `s` must restore
+    // the installed preset rather than leaving a temporary benchmark preset loaded.
+    press(&mut app, KeyCode::Char('a'));
+    let installed_name = app.save.applied().expect("applied").preset_name.clone();
+    let installed_eq = sim
+        .lock()
+        .expect("lock")
+        .eq
+        .clone()
+        .expect("installed eq active");
+    press(&mut app, KeyCode::Char('b'));
+    assert!(app.save.benchmark.is_running());
+    press(&mut app, KeyCode::Char('s'));
+    assert!(!app.save.benchmark.is_running());
+    assert!(app.save.error.is_none(), "{:?}", app.save.error);
+    assert_eq!(
+        app.save.applied().expect("still applied").preset_name,
+        installed_name
+    );
+    let restored_eq = sim.lock().expect("lock").eq.clone().expect("restored eq");
+    assert_eq!(restored_eq.is_fir(), installed_eq.is_fir());
+    assert_eq!(
+        restored_eq.channels[0].len(),
+        installed_eq.channels[0].len()
+    );
     let _ = std::fs::remove_dir_all(root);
 }

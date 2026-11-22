@@ -11,7 +11,6 @@ use crate::audio::Channel;
 use crate::eq::compare::{
     design_all_loudness_matched, evaluate_raw, evaluate_verified, summary_text,
 };
-use crate::eq::fit::Design;
 use crate::eq::{DesignContext, export};
 use crate::platform::Applied;
 
@@ -263,15 +262,12 @@ impl App {
         if all.is_empty() {
             return;
         }
-        let restore_design = self
-            .save
-            .applied()
-            .and_then(|_| self.design.clone().map(Box::new));
+        let restore_applied = self.save.applied().cloned();
         self.save.benchmark = BenchmarkState::Running {
             queue: all,
             index: 0,
             results: Vec::new(),
-            restore_design,
+            restore_applied,
             temp_applied: None,
         };
         self.save.error = None;
@@ -369,14 +365,14 @@ impl App {
         let BenchmarkState::Running {
             queue,
             results,
-            restore_design,
+            restore_applied,
             temp_applied,
             ..
         } = prev
         else {
             return;
         };
-        self.restore_after_benchmark(restore_design.as_deref(), temp_applied.as_ref());
+        self.restore_after_benchmark(restore_applied.as_ref(), temp_applied.as_ref());
 
         let raw = if let (Some(al), Some(ar), Some(ml), Some(mr)) = (
             self.measure.positions[0].first(),
@@ -412,27 +408,29 @@ impl App {
         }
         let prev = std::mem::take(&mut self.save.benchmark);
         if let BenchmarkState::Running {
-            restore_design,
+            restore_applied,
             temp_applied,
             ..
         } = prev
         {
-            self.restore_after_benchmark(restore_design.as_deref(), temp_applied.as_ref());
+            self.restore_after_benchmark(restore_applied.as_ref(), temp_applied.as_ref());
         }
     }
 
     fn restore_after_benchmark(
         &mut self,
-        restore_design: Option<&Design>,
+        restore_applied: Option<&Applied>,
         temp_applied: Option<&Applied>,
     ) {
-        if let (Some(design), Some(sink)) = (restore_design, self.sink().cloned()) {
-            if let Ok(session) = self.session() {
-                let parent = session.dir().to_path_buf();
-                let _ = self.system.apply_eq(&design.eq, &parent, &sink);
-            }
+        let result = if let Some(applied) = restore_applied {
+            self.system.reload_preset(applied)
         } else if let Some(applied) = temp_applied {
-            let _ = self.system.undo_eq(applied);
+            self.system.undo_eq(applied).map(|_| ())
+        } else {
+            Ok(())
+        };
+        if let Err(e) = result {
+            self.save.error = Some(format!("Could not restore {}: {e:#}", self.eq_host_name()));
         }
     }
 
