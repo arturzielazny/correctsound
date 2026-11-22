@@ -93,7 +93,7 @@ impl App {
     }
 
     /// What a design is made from, sharing the measurement snapshot across option tweaks.
-    fn design_inputs(&mut self) -> Option<DesignInputs> {
+    pub(super) fn design_inputs(&mut self) -> Option<DesignInputs> {
         let generation = self.measure.generation;
         let snapshot = match &self.design_snapshot {
             Some((g, snap)) if *g == generation => Arc::clone(snap),
@@ -187,14 +187,22 @@ impl App {
 }
 
 /// The measurement and options a design is made from.
-struct DesignInputs {
+pub(super) struct DesignInputs {
     snapshot: Arc<DesignSnapshot>,
     options: DesignOptions,
 }
 
 impl DesignInputs {
-    fn design(&self) -> Design {
+    pub(super) fn design(&self) -> Design {
         design_with_context(&DesignContext {
+            responses: [&self.snapshot.responses[0], &self.snapshot.responses[1]],
+            analyses: [&self.snapshot.analyses[0], &self.snapshot.analyses[1]],
+            options: &self.options,
+        })
+    }
+
+    pub(super) fn design_all_loudness_matched(&self) -> Vec<(crate::eq::CorrectionMethod, Design)> {
+        crate::eq::compare::design_all_loudness_matched(&DesignContext {
             responses: [&self.snapshot.responses[0], &self.snapshot.responses[1]],
             analyses: [&self.snapshot.analyses[0], &self.snapshot.analyses[1]],
             options: &self.options,

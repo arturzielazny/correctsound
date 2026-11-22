@@ -162,6 +162,13 @@ fn steps(app: &App, host: &str, lines: &mut Vec<Line<'static>>) {
         )),
     }
     // 4. Compare / benchmark all methods.
+    if app.batch_designing() {
+        lines.push(Line::from(Span::styled(
+            "   Designing all methods…  (s cancel)",
+            Style::default().fg(ACCENT).bold(),
+        )));
+        return;
+    }
     if !s.exported_presets.is_empty() {
         lines.push(Line::from(ok(&format!(
             "Exported {} loudness-matched presets to {host}: {}",

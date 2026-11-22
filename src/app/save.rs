@@ -5,13 +5,12 @@ use std::path::PathBuf;
 use anyhow::Result;
 
 use super::keys::KeyCode;
-use super::{App, BenchmarkState, InstallState, Purpose, SaveState, VerifyResult};
+use super::{App, BatchKind, BenchmarkState, InstallState, Purpose, SaveState, Step, VerifyResult};
 use crate::analysis::Responses;
 use crate::audio::Channel;
-use crate::eq::compare::{
-    design_all_loudness_matched, evaluate_raw, evaluate_verified, summary_text,
-};
-use crate::eq::{DesignContext, export};
+use crate::eq::compare::{evaluate_raw, evaluate_verified, summary_text};
+use crate::eq::fit::Design;
+use crate::eq::{CorrectionMethod, export};
 use crate::platform::Applied;
 
 impl App {
@@ -158,6 +157,12 @@ impl App {
             }
             return;
         }
+        if self.batch_designing() {
+            if code == KeyCode::Char('s') {
+                self.batch_job = None;
+            }
+            return;
+        }
         match code {
             KeyCode::Tab => self.show_next_channels(),
             KeyCode::Char('a') if self.can_apply() && self.save.applied().is_none() => self.apply(),
@@ -212,19 +217,56 @@ impl App {
         }
     }
 
-    /// Exports one loudness-matched preset per [`crate::eq::CorrectionMethod`] into the EQ host
-    /// without changing autoload or the currently active preset.
-    pub(super) fn export_comparison_presets(&mut self) {
-        let [Some(l), Some(r)] = &self.measure.responses else {
+    /// Starts designing all methods in the background for either preset export (`p`) or the
+    /// live verification benchmark (`b`), so the key returns at once.
+    fn start_batch_design(&mut self, kind: BatchKind) {
+        if self.batch_job.is_some() {
+            return;
+        }
+        let Some(inputs) = self.design_inputs() else {
             return;
         };
-        let all = design_all_loudness_matched(&DesignContext {
-            responses: [l, r],
-            analyses: [&self.measure.positions[0], &self.measure.positions[1]],
-            options: &self.design_options,
-        });
+        let generation = self.measure.generation;
+        self.save.error = None;
+        let rx =
+            crate::background::spawn(move || (generation, inputs.design_all_loudness_matched()));
+        self.batch_job = Some((kind, rx));
+    }
+
+    /// Collects a finished background all-methods design and proceeds to preset export or
+    /// benchmark sweeps.
+    pub(super) fn poll_batch_design(&mut self) {
+        let finished = match &self.batch_job {
+            Some((kind, rx)) => match rx.try_recv() {
+                Ok(payload) => Some(Ok((*kind, payload))),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            },
+            None => None,
+        };
+        let Some(outcome) = finished else { return };
+        self.batch_job = None;
+        let Ok((kind, (generation, all))) = outcome else {
+            return;
+        };
+        if generation != self.measure.generation || self.step != Step::Save {
+            return;
+        }
+        match kind {
+            BatchKind::ExportPresets => self.finish_export_presets(&all),
+            BatchKind::Benchmark => self.begin_benchmark(all),
+        }
+    }
+
+    /// Queues exporting one loudness-matched preset per [`CorrectionMethod`] into the EQ host
+    /// without changing autoload or the currently active preset.
+    pub(super) fn export_comparison_presets(&mut self) {
+        self.start_batch_design(BatchKind::ExportPresets);
+    }
+
+    fn finish_export_presets(&mut self, all: &[(CorrectionMethod, Design)]) {
         let mut names = Vec::with_capacity(all.len());
-        for (method, design) in &all {
+        for (method, design) in all {
             let name = format!("CoSo-Cmp-{}", method.slug());
             match self.system.save_named_preset(&design.eq, &name) {
                 Ok(_) => names.push(name),
@@ -238,12 +280,12 @@ impl App {
         self.save.error = None;
     }
 
-    /// Starts measuring every [`crate::eq::CorrectionMethod`] through the EQ host in turn and
-    /// building a side-by-side summary.
+    /// Starts designing and measuring every [`CorrectionMethod`] through the EQ host in turn
+    /// and building a side-by-side summary.
     pub(super) fn start_benchmark(&mut self) {
-        let [Some(l), Some(r)] = &self.measure.responses else {
+        if self.measure.responses.iter().any(Option::is_none) {
             return;
-        };
+        }
         if self.audio.is_none() {
             let (Some(mic), Some(sink)) = (self.mic().cloned(), self.sink().cloned()) else {
                 self.save.error = Some(
@@ -254,11 +296,10 @@ impl App {
             };
             self.audio = Some(self.system.audio(&mic, &sink));
         }
-        let all = design_all_loudness_matched(&DesignContext {
-            responses: [l, r],
-            analyses: [&self.measure.positions[0], &self.measure.positions[1]],
-            options: &self.design_options,
-        });
+        self.start_batch_design(BatchKind::Benchmark);
+    }
+
+    fn begin_benchmark(&mut self, all: Vec<(CorrectionMethod, Design)>) {
         if all.is_empty() {
             return;
         }

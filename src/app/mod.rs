@@ -194,6 +194,15 @@ impl BenchmarkState {
     }
 }
 
+/// What a background all-methods design job on the Save screen will do once finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BatchKind {
+    ExportPresets,
+    Benchmark,
+}
+
+type BatchDesignJob = Receiver<(u64, Vec<(crate::eq::CorrectionMethod, Design)>)>;
+
 /// Save & apply progress.
 #[derive(Debug, Clone, Default)]
 pub struct SaveState {
@@ -314,6 +323,9 @@ pub struct App {
     /// A design being worked out in the background after a key changed the options, tagged
     /// with the measurement generation it was started from.
     design_job: Option<Receiver<(u64, Design)>>,
+    /// All correction methods being designed in the background for `p` (preset export) or `b`
+    /// (benchmark), tagged with the measurement generation.
+    batch_job: Option<(BatchKind, BatchDesignJob)>,
     /// Designs worked out so far (in the background or not).
     pub designs_run: usize,
     /// The room guessed in the background: the measurement generation and the guesses.
@@ -459,6 +471,7 @@ impl App {
             design: None,
             design_snapshot: None,
             design_job: None,
+            batch_job: None,
             designs_run: 0,
             room_job: None,
             room_stale: false,
@@ -639,6 +652,7 @@ impl App {
             Step::Level => self.level.stop(),
             Step::Measure | Step::Save => {
                 self.measure.cancel();
+                self.batch_job = None;
                 self.abort_benchmark_if_running();
                 self.placement = None;
             }
@@ -827,6 +841,7 @@ impl App {
     pub fn tick(&mut self) {
         self.poll_eq_bypass();
         self.poll_design();
+        self.poll_batch_design();
         self.collect_room_guess(false);
         self.settle_room();
         match self.step {
@@ -881,11 +896,17 @@ impl App {
         all.get(all.len() / 2).copied()
     }
 
+    /// True while all correction methods are being designed in the background on the Save screen.
+    #[must_use]
+    pub fn batch_designing(&self) -> bool {
+        self.batch_job.is_some()
+    }
+
     /// True while work runs in the background (a design, the room guess); the screen keeps
     /// answering keys meanwhile.
     #[must_use]
     pub fn working(&self) -> bool {
-        self.designing() || self.room_job.is_some()
+        self.designing() || self.batch_designing() || self.room_job.is_some()
     }
 
     /// The simulator's state, when simulating: tests plug the mic in, add outputs or move

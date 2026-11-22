@@ -95,8 +95,18 @@ fn save_screen_exports_presets_and_benchmarks_all_methods() {
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.step, Step::Save);
 
-    // Export loudness-matched presets for all methods without touching autoload.
+    // Export loudness-matched presets for all methods without touching autoload; key must
+    // return immediately while designs run in the background.
+    let t_p = Instant::now();
     press(&mut app, KeyCode::Char('p'));
+    assert!(
+        t_p.elapsed() < Duration::from_millis(50),
+        "p key blocked the UI thread for {:?}",
+        t_p.elapsed()
+    );
+    tick_until(&mut app, "preset export", Duration::from_secs(15), |a| {
+        !a.batch_designing() && !a.save.exported_presets.is_empty()
+    });
     assert_eq!(
         app.save.exported_presets.len(),
         CorrectionMethod::ALL.len(),
@@ -111,14 +121,18 @@ fn save_screen_exports_presets_and_benchmarks_all_methods() {
         assert!(st.eq.is_none());
     }
 
-    // Run full multi-method verification benchmark through the simulator.
+    // Run full multi-method verification benchmark through the simulator; key must return
+    // immediately while designs run in the background.
+    let t_b = Instant::now();
     press(&mut app, KeyCode::Char('b'));
     assert!(
-        app.save.benchmark.is_running(),
-        "benchmark failed to start: {:?} {:?}",
-        app.save.error,
-        app.measure.issue
+        t_b.elapsed() < Duration::from_millis(50),
+        "b key blocked the UI thread for {:?}",
+        t_b.elapsed()
     );
+    tick_until(&mut app, "benchmark start", Duration::from_secs(15), |a| {
+        a.save.benchmark.is_running()
+    });
     tick_until(&mut app, "benchmark all", Duration::from_secs(60), |a| {
         matches!(a.save.benchmark, BenchmarkState::Done { .. })
     });
@@ -169,7 +183,12 @@ fn save_screen_exports_presets_and_benchmarks_all_methods() {
         .clone()
         .expect("installed eq active");
     press(&mut app, KeyCode::Char('b'));
-    assert!(app.save.benchmark.is_running());
+    tick_until(
+        &mut app,
+        "second benchmark start",
+        Duration::from_secs(15),
+        |a| a.save.benchmark.is_running(),
+    );
     press(&mut app, KeyCode::Char('s'));
     assert!(!app.save.benchmark.is_running());
     assert!(app.save.error.is_none(), "{:?}", app.save.error);
