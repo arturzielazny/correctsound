@@ -407,6 +407,10 @@ pub fn apply(
 /// Backs up live settings (if not already backed up), writes and loads a named preset with
 /// bypass off, and leaves autoload untouched (for temporary verification benchmarks).
 ///
+/// Waits briefly after `easyeffects -l` so EasyEffects finishes reconfiguring plugins (and, for
+/// FIR presets, loading the `.irs` kernel into `zita-convolver` and relinking PipeWire) before
+/// the verification sweep starts.
+///
 /// # Errors
 ///
 /// Fails if backup, preset write, or EasyEffects CLI loading fails.
@@ -414,6 +418,12 @@ pub fn load_temporary(eq: &EqSet, name: &str, backup_parent: &Path) -> Result<Ap
     let backup_dir = ensure_backup_dir(backup_parent)?;
     let path = write_named_preset(eq, name)?;
     reload_preset(name)?;
+    let settle = if eq.is_fir() {
+        Duration::from_millis(600)
+    } else {
+        Duration::from_millis(300)
+    };
+    std::thread::sleep(settle);
     Ok(Applied {
         preset_name: name.to_owned(),
         preset_path: path,

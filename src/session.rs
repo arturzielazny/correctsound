@@ -172,11 +172,13 @@ impl Session {
     }
 }
 
-/// Encodes stereo 32-bit float WAV bytes (interleaved `[left, right]`) at the app sample rate.
+/// Encodes stereo 32-bit IEEE float WAV bytes (interleaved `[left, right]`) at the app sample
+/// rate, using standard `WAVE_FORMAT_IEEE_FLOAT` (`0x0003`) with a `fact` chunk for maximum
+/// compatibility across convolvers (EasyEffects / libsndfile, Equalizer APO, CamillaDSP, REW).
 ///
 /// # Errors
 ///
-/// Fails on mismatched channel lengths or WAV encoding errors.
+/// Fails on mismatched channel lengths or if the payload exceeds WAV's 4 GiB RIFF limit.
 pub fn encode_stereo_wav(channels: &[Vec<f32>; 2]) -> Result<Vec<u8>> {
     if channels[0].len() != channels[1].len() {
         bail!(
@@ -185,20 +187,38 @@ pub fn encode_stereo_wav(channels: &[Vec<f32>; 2]) -> Result<Vec<u8>> {
             channels[1].len()
         );
     }
-    let spec = hound::WavSpec {
-        channels: 2,
-        sample_rate: SAMPLE_RATE,
-        bits_per_sample: 32,
-        sample_format: hound::SampleFormat::Float,
-    };
-    let mut bytes = std::io::Cursor::new(Vec::new());
-    let mut w = hound::WavWriter::new(&mut bytes, spec)?;
+    let frames = u32::try_from(channels[0].len()).context("stereo WAV too long for RIFF")?;
+    let data_bytes = frames
+        .checked_mul(8)
+        .context("stereo WAV byte size exceeds 4 GiB RIFF limit")?;
+    // Header: 12 ("RIFF"+size+"WAVE") + 26 ("fmt "+18) + 12 ("fact"+4) + 8 ("data"+size) = 58.
+    let riff_size = data_bytes
+        .checked_add(50)
+        .context("stereo WAV exceeds 4 GiB RIFF limit")?;
+    let byte_rate = SAMPLE_RATE * 8;
+    let mut out = Vec::with_capacity(58 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&18u32.to_le_bytes()); // chunk size
+    out.extend_from_slice(&3u16.to_le_bytes()); // WAVE_FORMAT_IEEE_FLOAT
+    out.extend_from_slice(&2u16.to_le_bytes()); // channels
+    out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&8u16.to_le_bytes()); // block align (2 * 4)
+    out.extend_from_slice(&32u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(&0u16.to_le_bytes()); // cbSize
+    out.extend_from_slice(b"fact");
+    out.extend_from_slice(&4u32.to_le_bytes());
+    out.extend_from_slice(&frames.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
     for (&l, &r) in channels[0].iter().zip(&channels[1]) {
-        w.write_sample(l)?;
-        w.write_sample(r)?;
+        out.extend_from_slice(&l.to_le_bytes());
+        out.extend_from_slice(&r.to_le_bytes());
     }
-    w.finalize()?;
-    Ok(bytes.into_inner())
+    Ok(out)
 }
 
 /// Writes stereo 32-bit float WAV (interleaved `[left, right]`) at the app sample rate.
@@ -329,5 +349,21 @@ mod tests {
         assert!(read_wav(&pcm).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encode_stereo_wav_writes_standard_ieee_float_with_fact_chunk() {
+        let stereo = [vec![0.25f32, -0.5, 0.75], vec![-0.125f32, 0.5, -0.25]];
+        let bytes = encode_stereo_wav(&stereo).expect("encode");
+        // Verify IEEE float tag (0x0003) and fact chunk are present.
+        assert_eq!(&bytes[20..22], &3u16.to_le_bytes());
+        assert_eq!(&bytes[38..42], b"fact");
+        let mut r = hound::WavReader::new(std::io::Cursor::new(bytes)).expect("hound reads it");
+        let spec = r.spec();
+        assert_eq!(spec.channels, 2);
+        assert_eq!(spec.sample_rate, SAMPLE_RATE);
+        assert_eq!(spec.sample_format, hound::SampleFormat::Float);
+        let interleaved: Vec<f32> = r.samples::<f32>().map(|s| s.expect("sample")).collect();
+        assert_eq!(interleaved, vec![0.25, -0.125, -0.5, 0.5, 0.75, -0.25]);
     }
 }
