@@ -161,8 +161,8 @@ impl PhaseAnalysis {
                 (z0 * (1.0 - t) + z1 * t).arg()
             })
             .collect();
-        // Unwrap downwards from 10 kHz (where tweeter is flat & clean) so low-frequency comb dips
-        // cannot poison the high-frequency reference.
+        // Unwrap downwards from 20 kHz, then normalise to 0 rad over 8–12 kHz (where the
+        // tweeter is flat & clean) so low-frequency comb dips cannot poison the reference.
         let mut xover_unwrapped = unwrap_phase_downwards(&xover_ex_grid_wrapped);
         let ref_vals: Vec<f64> = freqs
             .iter()
@@ -188,6 +188,21 @@ impl PhaseAnalysis {
             xover_excess_phase_rad: xover_unwrapped,
             peak_subsample,
             inverted_polarity,
+        }
+    }
+
+    /// FDW (~6-cycle) wrapped phase at [`grid`] index `idx` with the direct-sound impulse's
+    /// physical polarity restored (`+π` when [`Self::inverted_polarity`] is true).
+    ///
+    /// Use this instead of [`Self::fdw_phase_rad`] whenever comparing Left against Right, so a
+    /// polarity inversion on one speaker is preserved rather than masked.
+    #[must_use]
+    pub fn signed_fdw_phase_rad(&self, idx: usize) -> f64 {
+        let p = self.fdw_phase_rad[idx];
+        if self.inverted_polarity {
+            wrap_pi(p + PI)
+        } else {
+            p
         }
     }
 }
@@ -312,16 +327,13 @@ fn subsample_peak_offset(ir: &[f64], peak: usize) -> f64 {
     }
 }
 
-/// Wraps an angle in radians into `[-π, π]`.
+/// Wraps an angle in radians into `[-π, π]` in O(1), returning `0.0` for non-finite inputs.
 #[must_use]
-pub fn wrap_pi(mut a: f64) -> f64 {
-    while a > PI {
-        a -= TAU;
+pub fn wrap_pi(a: f64) -> f64 {
+    if !a.is_finite() {
+        return 0.0;
     }
-    while a < -PI {
-        a += TAU;
-    }
-    a
+    (a + PI).rem_euclid(TAU) - PI
 }
 
 fn unwrap_phase(wrapped: &[f64]) -> Vec<f64> {
@@ -481,5 +493,42 @@ mod tests {
             "expected large excess GD at 100 Hz, got {:.2} ms",
             pa.excess_gd_ms[i100]
         );
+    }
+
+    #[test]
+    fn wrap_pi_handles_large_and_non_finite_angles() {
+        assert_eq!(wrap_pi(f64::NAN), 0.0);
+        assert_eq!(wrap_pi(f64::INFINITY), 0.0);
+        assert_eq!(wrap_pi(f64::NEG_INFINITY), 0.0);
+        assert!((wrap_pi(0.0)).abs() < 1e-12);
+        assert!((wrap_pi(1e9 * TAU + 0.5) - 0.5).abs() < 1e-6);
+        assert!((wrap_pi(-1e9 * TAU - 0.5) + 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn signed_fdw_phase_preserves_inverted_polarity() {
+        let rate = f64::from(SAMPLE_RATE);
+        let peak = 2000;
+        let mut ir_pos = vec![0.0; 1 << 16];
+        ir_pos[peak] = 1.0;
+        let mut ir_neg = vec![0.0; 1 << 16];
+        ir_neg[peak] = -1.0;
+
+        let pos = PhaseAnalysis::analyze(&ir_pos, peak, rate);
+        let neg = PhaseAnalysis::analyze(&ir_neg, peak, rate);
+        assert!(!pos.inverted_polarity);
+        assert!(neg.inverted_polarity);
+
+        let freqs = grid();
+        for (i, &f) in freqs.iter().enumerate() {
+            if (60.0..=5_000.0).contains(&f) {
+                let diff = wrap_pi(pos.signed_fdw_phase_rad(i) - neg.signed_fdw_phase_rad(i)).abs();
+                assert!(
+                    (diff - PI).abs() < 0.05,
+                    "{f:.1} Hz: expected ~180° polarity difference, got {:.1}°",
+                    diff.to_degrees()
+                );
+            }
+        }
     }
 }

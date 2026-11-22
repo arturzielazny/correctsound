@@ -674,18 +674,27 @@ fn solve_linear(a: &[f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
 /// Checks post-EQ Left vs Right FDW phase mismatch in `60–150 Hz` and, if spatially coherent
 /// and large (> 35° median), fits one zero-latency 2nd-order all-pass biquad on whichever
 /// channel improves mono bass summation the most.
+///
+/// Single-channel sweeps reference each speaker to its own direct-sound peak (assuming equal
+/// direct-sound arrival time at a centred seat); paired per-position differences preserve
+/// physical polarity via [`crate::dsp::phase::PhaseAnalysis::signed_fdw_phase_rad`].
 fn fit_mono_bass_allpass(
     analyses: [&[SweepAnalysis]; 2],
     filters: [&[Filter]; 2],
     max_total: usize,
 ) -> Option<(usize, Filter)> {
-    if analyses[0].is_empty() || analyses[1].is_empty() {
+    let pairs = analyses[0].len().min(analyses[1].len());
+    if pairs == 0 {
         return None;
     }
     let freqs = crate::dsp::spectrum::grid();
     let n = freqs.len();
-    if analyses[0][0].phase.fdw_phase_rad.len() != n
-        || analyses[1][0].phase.fdw_phase_rad.len() != n
+    if analyses[0][..pairs]
+        .iter()
+        .any(|a| a.phase.fdw_phase_rad.len() != n)
+        || analyses[1][..pairs]
+            .iter()
+            .any(|a| a.phase.fdw_phase_rad.len() != n)
     {
         return None;
     }
@@ -700,22 +709,21 @@ fn fit_mono_bass_allpass(
         h.arg()
     };
 
-    // Collect frequencies in 60..150 Hz where both channels have high multi-position coherence.
+    // Collect frequencies in 60..150 Hz where the paired L−R phase difference is spatially coherent.
     let mut band_f = Vec::new();
     let mut band_diff = Vec::new();
     for (i, &f) in freqs.iter().enumerate() {
         if !(60.0..=150.0).contains(&f) {
             continue;
         }
-        let (mean_l, coh_l) = circular_mean_phase(analyses[0], i);
-        let (mean_r, coh_r) = circular_mean_phase(analyses[1], i);
-        if coh_l.min(coh_r) < 0.80 {
+        let (mean_diff, coh) =
+            circular_mean_lr_diff(&analyses[0][..pairs], &analyses[1][..pairs], i);
+        if coh < 0.80 {
             continue;
         }
-        let phi_l = mean_l + eq_phase(0, f);
-        let phi_r = mean_r + eq_phase(1, f);
+        let eq_diff = eq_phase(0, f) - eq_phase(1, f);
         band_f.push(f);
-        band_diff.push(wrap_pi(phi_l - phi_r));
+        band_diff.push(wrap_pi(mean_diff + eq_diff));
     }
     if band_f.len() < 8 {
         return None;
@@ -754,12 +762,21 @@ fn fit_mono_bass_allpass(
         .map(|(_, ch, ap)| (ch, ap))
 }
 
-fn circular_mean_phase(analyses: &[SweepAnalysis], idx: usize) -> (f64, f64) {
-    let sum = analyses
+fn circular_mean_lr_diff(
+    left: &[SweepAnalysis],
+    right: &[SweepAnalysis],
+    idx: usize,
+) -> (f64, f64) {
+    let pairs = left.len().min(right.len());
+    let sum = left[..pairs]
         .iter()
-        .map(|a| Complex::from_polar(1.0, a.phase.fdw_phase_rad[idx]))
+        .zip(&right[..pairs])
+        .map(|(l, r)| {
+            let d = wrap_pi(l.phase.signed_fdw_phase_rad(idx) - r.phase.signed_fdw_phase_rad(idx));
+            Complex::from_polar(1.0, d)
+        })
         .sum::<Complex<f64>>();
-    let mean = sum / analyses.len() as f64;
+    let mean = sum / pairs as f64;
     (mean.arg(), mean.norm())
 }
 

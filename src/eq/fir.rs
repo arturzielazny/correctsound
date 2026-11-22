@@ -4,8 +4,8 @@
 //! - [`design_min_phase`] produces a causal 32,768-tap minimum-phase kernel (~0 ms latency,
 //!   zero pre-ringing, 1.46 Hz bass resolution for active modal damping).
 //! - [`design_mixed_phase`] adds smooth speaker-crossover phase linearisation (from the 4 ms
-//!   anechoic-ish window) and coherence-weighted 50–240 Hz L/R bass phase alignment, centred
-//!   at a 4,096-sample (85.3 ms) causal pre-delay.
+//!   anechoic-ish window, when a 4th-order ~360° rotation is detected) and coherence-weighted
+//!   45–260 Hz L/R bass phase alignment, centred at a 4,096-sample (85.3 ms) causal pre-delay.
 
 use std::f64::consts::{PI, TAU};
 
@@ -57,7 +57,12 @@ pub fn design_mixed_phase(ctx: &DesignContext<'_>) -> Design {
     let phi_mins: [Vec<f64>; 2] = [0, 1].map(|c| min_phase_rad(&mags[c]));
 
     // 1. Speaker crossover excess-phase inverse from the 4 ms window.
-    let xover_phi_grid = estimate_crossover_phase(ctx.analyses, &ideal.freqs);
+    let all_phases: Vec<&crate::dsp::phase::PhaseAnalysis> = ctx
+        .analyses
+        .iter()
+        .flat_map(|ch| ch.iter().map(|a| &a.phase))
+        .collect();
+    let xover_phi_grid = estimate_crossover_phase(&all_phases, &ideal.freqs);
     let xover_phi_lin: Vec<f64> = lin_freqs
         .iter()
         .map(|&f| {
@@ -69,7 +74,7 @@ pub fn design_mixed_phase(ctx: &DesignContext<'_>) -> Design {
         })
         .collect();
 
-    // 2. Post-magnitude-EQ L vs R FDW bass phase alignment (50–240 Hz), weighted by coherence².
+    // 2. Post-magnitude-EQ L vs R FDW bass phase alignment (45–260 Hz), weighted by coherence².
     let lr_corr_grid = estimate_lr_bass_phase_corr(ctx.analyses, &ideal.freqs, &phi_mins, bin_hz);
     let lr_corr_lin: Vec<f64> = lin_freqs
         .iter()
@@ -229,29 +234,41 @@ fn synthesise_ir(mag: &[f64], phase: &[f64], taps: usize, fade_head: bool) -> Ve
     h.into_iter().map(|v| v as f32).collect()
 }
 
-/// Estimates the speaker's smooth crossover excess phase (radians, 0 above 12 kHz, anchored to
-/// `2π` at DC if a 4th-order rotation is detected) from the 4 ms window across all valid positions.
+/// Estimates the speaker's smooth 4th-order (~360°) crossover excess phase (radians, 0 above
+/// 12 kHz, anchored to `2π` below 150 Hz) from the 4 ms window across all valid positions.
+///
+/// Only captures whose 200–350 Hz low-frequency plateau sits in `250°..=420°` are accepted
+/// (a 4th-order LR4 crossover normalised at 8–12 kHz reads ~280–345° at 200–350 Hz, whereas
+/// 2nd-order ~180° crossovers sit below 190° and are skipped cleanly so no synthetic bass
+/// rotation is injected).
 fn estimate_crossover_phase(
-    analyses: [&[crate::dsp::sweep::SweepAnalysis]; 2],
+    phases: &[&crate::dsp::phase::PhaseAnalysis],
     freqs: &[f64],
 ) -> Vec<f64> {
     let n = freqs.len();
-    let idx_200 = freqs
+    let plateau_indices: Vec<usize> = freqs
         .iter()
         .enumerate()
-        .min_by(|a, b| (a.1 - 200.0).abs().total_cmp(&(b.1 - 200.0).abs()))
-        .map_or(0, |(i, _)| i);
+        .filter(|&(_, &f)| (200.0..=350.0).contains(&f))
+        .map(|(i, _)| i)
+        .collect();
+    if plateau_indices.is_empty() {
+        return vec![0.0; n];
+    }
 
     let mut valid: Vec<&[f64]> = Vec::new();
-    for ch in analyses {
-        for a in ch {
-            let p = &a.phase.xover_excess_phase_rad;
-            if p.len() == n {
-                let deg200 = p[idx_200].to_degrees();
-                // Keep smooth crossover rotations (ignore comb-induced 2*pi unwrap jumps).
-                if (120.0..=420.0).contains(&deg200) {
-                    valid.push(p.as_slice());
-                }
+    let mut plateau_buf = Vec::with_capacity(plateau_indices.len());
+    for pa in phases {
+        let p = &pa.xover_excess_phase_rad;
+        if p.len() == n {
+            plateau_buf.clear();
+            plateau_buf.extend(plateau_indices.iter().map(|&i| p[i].to_degrees()));
+            plateau_buf.sort_by(f64::total_cmp);
+            let plateau_deg = plateau_buf[plateau_buf.len() / 2];
+            // Accept only genuine ~360° (4th-order) crossover rotations; skip 2nd-order
+            // (~180°) crossovers and comb-induced unwrap jumps cleanly.
+            if (250.0..=420.0).contains(&plateau_deg) {
+                valid.push(p.as_slice());
             }
         }
     }
@@ -291,8 +308,12 @@ fn estimate_crossover_phase(
     out
 }
 
-/// Computes the coherence-weighted L−R residual phase correction (radians) in `50–240 Hz` after
+/// Computes the coherence-weighted L−R residual phase correction (radians) in `45–260 Hz` after
 /// accounting for the minimum-phase EQ's own phase shift.
+///
+/// Compares paired per-position captures using [`crate::dsp::phase::PhaseAnalysis::signed_fdw_phase_rad`]
+/// so physical polarity inversions are preserved. Single-stream sweeps reference each channel to
+/// its own direct-sound peak (assuming a centred seat with equal arrival time).
 fn estimate_lr_bass_phase_corr(
     analyses: [&[crate::dsp::sweep::SweepAnalysis]; 2],
     freqs: &[f64],
@@ -300,10 +321,14 @@ fn estimate_lr_bass_phase_corr(
     bin_hz: f64,
 ) -> Vec<f64> {
     let n = freqs.len();
-    if analyses[0].is_empty()
-        || analyses[1].is_empty()
-        || analyses[0][0].phase.fdw_phase_rad.len() != n
-        || analyses[1][0].phase.fdw_phase_rad.len() != n
+    let pairs = analyses[0].len().min(analyses[1].len());
+    if pairs == 0
+        || analyses[0][..pairs]
+            .iter()
+            .any(|a| a.phase.fdw_phase_rad.len() != n)
+        || analyses[1][..pairs]
+            .iter()
+            .any(|a| a.phase.fdw_phase_rad.len() != n)
     {
         return vec![0.0; n];
     }
@@ -319,20 +344,17 @@ fn estimate_lr_bass_phase_corr(
     let mut mean_diff = vec![0.0; n];
     let mut coh = vec![0.0; n];
     for (i, &f) in freqs.iter().enumerate() {
-        let zl = analyses[0]
+        let z = analyses[0][..pairs]
             .iter()
-            .map(|a| Complex::from_polar(1.0, a.phase.fdw_phase_rad[i]))
+            .zip(&analyses[1][..pairs])
+            .map(|(l, r)| {
+                let d = wrap_pi(l.phase.signed_fdw_phase_rad(i) - r.phase.signed_fdw_phase_rad(i));
+                Complex::from_polar(1.0, d)
+            })
             .sum::<Complex<f64>>()
-            / analyses[0].len() as f64;
-        let zr = analyses[1]
-            .iter()
-            .map(|a| Complex::from_polar(1.0, a.phase.fdw_phase_rad[i]))
-            .sum::<Complex<f64>>()
-            / analyses[1].len() as f64;
-        coh[i] = zl.norm().min(zr.norm());
-        let post_l = zl.arg() + phi_min_at(0, f);
-        let post_r = zr.arg() + phi_min_at(1, f);
-        mean_diff[i] = wrap_pi(post_l - post_r);
+            / pairs as f64;
+        coh[i] = z.norm();
+        mean_diff[i] = wrap_pi(z.arg() + phi_min_at(0, f) - phi_min_at(1, f));
     }
 
     // Smooth over ±1/8 octave weighted by coherence² and gate to 45–260 Hz with raised cosines.
@@ -458,5 +480,86 @@ mod tests {
             .fold(0.0f32, f32::max);
         let pre_db = 20.0 * f64::from(pre_peak / peak_val.max(1e-12)).max(1e-9).log10();
         assert!(pre_db < -45.0, "pre-ringing too high: {pre_db:.1} dB");
+    }
+
+    fn phase_from_ir(ir: &[f64]) -> crate::dsp::phase::PhaseAnalysis {
+        let peak = ir
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .map_or(0, |(i, _)| i);
+        crate::dsp::phase::PhaseAnalysis::analyze(ir, peak, f64::from(SAMPLE_RATE))
+    }
+
+    #[test]
+    fn crossover_phase_estimator_linearises_lr4_and_skips_second_order() {
+        let rate = f64::from(SAMPLE_RATE);
+        let freqs = grid();
+        let peak = 2000;
+
+        // 4th-order Linkwitz-Riley (LR4) crossover at 2 kHz has exact 2nd-order all-pass phase
+        // with Q = 1/sqrt(2) (~360° total rotation).
+        let mut ir_lr4 = vec![0.0; 1 << 15];
+        ir_lr4[peak] = 1.0;
+        let lr4 =
+            crate::dsp::biquad::Biquad::all_pass(rate, 2_000.0, std::f64::consts::FRAC_1_SQRT_2);
+        lr4.process(&mut ir_lr4[peak..]);
+        let p_lr4 = phase_from_ir(&ir_lr4);
+        let est_lr4 = estimate_crossover_phase(&[&p_lr4], &freqs);
+        let i50 = freqs
+            .iter()
+            .enumerate()
+            .min_by(|a, b| (a.1 - 50.0).abs().total_cmp(&(b.1 - 50.0).abs()))
+            .map_or(0, |(i, _)| i);
+        let i200 = freqs
+            .iter()
+            .enumerate()
+            .min_by(|a, b| (a.1 - 200.0).abs().total_cmp(&(b.1 - 200.0).abs()))
+            .map_or(0, |(i, _)| i);
+        let i12k = freqs
+            .iter()
+            .enumerate()
+            .min_by(|a, b| (a.1 - 12_000.0).abs().total_cmp(&(b.1 - 12_000.0).abs()))
+            .map_or(0, |(i, _)| i);
+        assert!(
+            (est_lr4[i50].to_degrees() - 360.0).abs() < 15.0,
+            "expected ~360° LR4 low-frequency anchor at 50 Hz, got {:.1}°",
+            est_lr4[i50].to_degrees()
+        );
+        assert!(
+            (260.0..=360.0).contains(&est_lr4[i200].to_degrees()),
+            "expected 260–360° LR4 phase at 200 Hz (normalised at 8–12 kHz), got {:.1}°",
+            est_lr4[i200].to_degrees()
+        );
+        assert!(
+            est_lr4[i12k].to_degrees().abs() < 20.0,
+            "expected ~0° LR4 phase at 12 kHz, got {:.1}°",
+            est_lr4[i12k].to_degrees()
+        );
+
+        // 2nd-order Linkwitz-Riley (LR2) crossover at 2 kHz is a 1st-order all-pass (~180°
+        // rotation): must be skipped cleanly rather than blended to 360°.
+        let k = (PI * 2_000.0 / rate).tan();
+        let a1 = (k - 1.0) / (k + 1.0);
+        let mut ir_lr2 = vec![0.0; 1 << 15];
+        let mut x_prev = 0.0;
+        let mut y_prev = 0.0;
+        for (i, slot) in ir_lr2.iter_mut().enumerate() {
+            let x = if i == peak { 1.0 } else { 0.0 };
+            let y = a1 * x + x_prev - a1 * y_prev;
+            *slot = y;
+            x_prev = x;
+            y_prev = y;
+        }
+        let p_lr2 = phase_from_ir(&ir_lr2);
+        let est_lr2 = estimate_crossover_phase(&[&p_lr2], &freqs);
+        assert!(
+            est_lr2.iter().all(|&p| p == 0.0),
+            "2nd-order (~180°) crossover must be skipped, got max {:.1}°",
+            est_lr2
+                .iter()
+                .map(|p| p.abs().to_degrees())
+                .fold(0.0_f64, f64::max)
+        );
     }
 }

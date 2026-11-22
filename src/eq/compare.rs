@@ -291,7 +291,8 @@ pub fn summary_text(raw: &MethodScore, scores: &[MethodScore]) -> String {
         s,
         "\nColumns: RMS L/R = full-band RMS vs target; Bass L/R = 60–250 Hz RMS; Peak L/R = worst\n\
          positive peak in 30–300 Hz; Pred L/R = measured vs predicted shape RMS; Decay L/R = worst\n\
-         30–200 Hz fade time (20 dB drop); L-R ph = median 60–120 Hz |L−R| FDW phase difference."
+         30–200 Hz fade time (20 dB drop); L-R ph = median 60–120 Hz |L−R| FDW phase difference\n\
+         (each speaker referenced to its own direct-sound peak; assumes a centred seat)."
     );
     s
 }
@@ -360,11 +361,14 @@ fn worst_decay_ms(a: &SweepAnalysis) -> f64 {
         .fold(0.0_f64, f64::max)
 }
 
+/// Median `60–120 Hz` `|L − R|` FDW phase difference (degrees), preserving impulse polarity via
+/// [`crate::dsp::phase::PhaseAnalysis::signed_fdw_phase_rad`]. Single-stream sweeps reference each
+/// speaker to its own direct-sound peak, so this assumes equal L/R arrival time (centred seat).
 fn lr_bass_phase_deg(left: &SweepAnalysis, right: &SweepAnalysis) -> f64 {
     let freqs = grid();
-    let pl = &left.phase.fdw_phase_rad;
-    let pr = &right.phase.fdw_phase_rad;
-    if pl.len() != freqs.len() || pr.len() != freqs.len() {
+    if left.phase.fdw_phase_rad.len() != freqs.len()
+        || right.phase.fdw_phase_rad.len() != freqs.len()
+    {
         return 0.0;
     }
     let mut diffs: Vec<f64> = freqs
@@ -372,7 +376,9 @@ fn lr_bass_phase_deg(left: &SweepAnalysis, right: &SweepAnalysis) -> f64 {
         .enumerate()
         .filter(|&(_, &f)| (60.0..=120.0).contains(&f))
         .map(|(i, _)| {
-            let z = Complex::from_polar(1.0, pl[i]) * Complex::from_polar(1.0, -pr[i]);
+            let pl = left.phase.signed_fdw_phase_rad(i);
+            let pr = right.phase.signed_fdw_phase_rad(i);
+            let z = Complex::from_polar(1.0, pl) * Complex::from_polar(1.0, -pr);
             wrap_pi(z.arg()).abs().to_degrees()
         })
         .collect();
