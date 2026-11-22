@@ -28,11 +28,23 @@ pub enum CorrectionMethod {
     /// Two-regime parametric EQ: 1.05 s bass + FDW direct sound, excess-phase cancellation
     /// mask, shared L+R treble shelf/bells, joint LM fit, and optional bass all-pass alignment.
     TwoRegimePeq,
+    /// Minimum-phase 32,768-tap FIR built from the two-regime ideal target (~0 ms latency,
+    /// zero pre-ringing, 1.5 Hz bass resolution for active modal damping).
+    MinPhaseFir,
+    /// Mixed-phase 32,768-tap FIR: same magnitude as [`Self::MinPhaseFir`] plus speaker
+    /// crossover linearisation and coherence-weighted 50–240 Hz L/R phase alignment (~85 ms).
+    MixedPhaseFir,
 }
 
 impl CorrectionMethod {
     /// All selectable correction methods, in cycle order.
-    pub const ALL: &'static [Self] = &[Self::Classic, Self::TightPeq, Self::TwoRegimePeq];
+    pub const ALL: &'static [Self] = &[
+        Self::Classic,
+        Self::TightPeq,
+        Self::TwoRegimePeq,
+        Self::MinPhaseFir,
+        Self::MixedPhaseFir,
+    ];
 
     /// Short display name shown in the UI and reports.
     #[must_use]
@@ -41,6 +53,8 @@ impl CorrectionMethod {
             Self::Classic => "Classic PEQ",
             Self::TightPeq => "Tight PEQ",
             Self::TwoRegimePeq => "Two-Regime PEQ",
+            Self::MinPhaseFir => "Min-phase FIR",
+            Self::MixedPhaseFir => "Mixed-phase FIR",
         }
     }
 
@@ -51,6 +65,8 @@ impl CorrectionMethod {
             Self::Classic => "classic",
             Self::TightPeq => "tight-peq",
             Self::TwoRegimePeq => "two-regime",
+            Self::MinPhaseFir => "min-fir",
+            Self::MixedPhaseFir => "mixed-fir",
         }
     }
 
@@ -64,6 +80,12 @@ impl CorrectionMethod {
             }
             Self::TwoRegimePeq => {
                 "1.05 s bass + FDW direct sound, shared treble shelf, min-phase dip mask & bass all-pass."
+            }
+            Self::MinPhaseFir => {
+                "32,768-tap minimum-phase FIR (0 ms latency, zero pre-ringing, high-res modal damping)."
+            }
+            Self::MixedPhaseFir => {
+                "32,768-tap mixed-phase FIR (+ crossover & 60–150 Hz L/R phase alignment, ~85 ms)."
             }
         }
     }
@@ -133,6 +155,8 @@ pub fn design_with_context(ctx: &DesignContext<'_>) -> Design {
             TIGHT_LIMITS,
         ),
         CorrectionMethod::TwoRegimePeq => super::two_regime::design(ctx),
+        CorrectionMethod::MinPhaseFir => super::fir::design_min_phase(ctx),
+        CorrectionMethod::MixedPhaseFir => super::fir::design_mixed_phase(ctx),
     }
 }
 

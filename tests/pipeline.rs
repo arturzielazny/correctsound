@@ -288,3 +288,80 @@ fn the_sharpest_simulated_resonance_rings_longest() {
         "{mode:?} vs {t60:.2} s"
     );
 }
+
+#[test]
+fn all_correction_methods_improve_and_verify_through_simulator() {
+    use correctsound::eq::{CorrectionMethod, DesignContext, design_with_context};
+
+    let config = SimConfig::default();
+    let state = Arc::new(Mutex::new(SimState::default()));
+    let backend = SimBackend::new(config.clone(), Arc::clone(&state));
+    let sweep = Sweep::new(SweepParams::default());
+    let cal = config.calibration();
+    let scale = SplScale::from_sens_factor(config.sens_factor);
+
+    let analyses = [
+        vec![measure(&backend, &sweep, Channel::Left, Route::Hardware)],
+        vec![measure(&backend, &sweep, Channel::Right, Route::Hardware)],
+    ];
+    let resp = [
+        responses(&analyses[0], &cal, scale, sweep.params().peak_dbfs),
+        responses(&analyses[1], &cal, scale, sweep.params().peak_dbfs),
+    ];
+
+    for &method in CorrectionMethod::ALL {
+        let options = DesignOptions {
+            method,
+            ..DesignOptions::default()
+        };
+        let d = design_with_context(&DesignContext {
+            responses: [&resp[0], &resp[1]],
+            analyses: [&analyses[0], &analyses[1]],
+            options: &options,
+        });
+        assert!(
+            d.channels[0].rms_after_db < d.channels[0].rms_before_db,
+            "{method}: left RMS did not improve ({:.2} -> {:.2})",
+            d.channels[0].rms_before_db,
+            d.channels[0].rms_after_db
+        );
+        assert!(
+            d.channels[1].rms_after_db < d.channels[1].rms_before_db,
+            "{method}: right RMS did not improve ({:.2} -> {:.2})",
+            d.channels[1].rms_before_db,
+            d.channels[1].rms_after_db
+        );
+
+        // Apply into the simulated EQ host and verify through Route::ThroughEq (covers both
+        // IIR biquads and partitioned FFT FIR convolution!).
+        state.lock().expect("lock").eq = Some(d.eq.clone());
+        let verified = measure_all(&config, &state, Route::ThroughEq);
+        for c in 0..2 {
+            let target = &d.channels[c].target;
+            let eq_shape = d.eq.shape_db(c, &resp[c].fit.freqs);
+            let expected: Vec<f64> = resp[c]
+                .fit
+                .db
+                .iter()
+                .zip(&eq_shape)
+                .map(|(m, e)| m + e + d.eq.trim_db[c])
+                .collect();
+            let diffs: Vec<f64> = resp[c]
+                .fit
+                .freqs
+                .iter()
+                .zip(&expected)
+                .zip(&verified[c].fit.db)
+                .filter(|&((&f, _), _)| target.in_range(f))
+                .map(|((_, &p), &v)| v - p)
+                .collect();
+            let mean = diffs.iter().sum::<f64>() / diffs.len() as f64;
+            let rms =
+                (diffs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / diffs.len() as f64).sqrt();
+            assert!(
+                rms < 0.8,
+                "{method} ch {c}: verification mismatch RMS = {rms:.2} dB"
+            );
+        }
+    }
+}
