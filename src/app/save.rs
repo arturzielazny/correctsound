@@ -5,10 +5,15 @@ use std::path::PathBuf;
 use anyhow::Result;
 
 use super::keys::KeyCode;
-use super::{App, InstallState, Purpose, SaveState, VerifyResult};
+use super::{App, BenchmarkState, InstallState, Purpose, SaveState, VerifyResult};
 use crate::analysis::Responses;
 use crate::audio::Channel;
-use crate::eq::export;
+use crate::eq::compare::{
+    design_all_loudness_matched, evaluate_raw, evaluate_verified, summary_text,
+};
+use crate::eq::fit::Design;
+use crate::eq::{DesignContext, export};
+use crate::platform::Applied;
 
 impl App {
     pub(super) fn write_outputs(&mut self) {
@@ -150,12 +155,27 @@ impl App {
         if self.measure.running() {
             if code == KeyCode::Char('s') {
                 self.measure.cancel();
+                self.abort_benchmark_if_running();
             }
             return;
         }
         match code {
             KeyCode::Tab => self.show_next_channels(),
             KeyCode::Char('a') if self.can_apply() && self.save.applied().is_none() => self.apply(),
+            KeyCode::Char('p') if self.can_apply() => self.export_comparison_presets(),
+            KeyCode::Char('p') => {
+                self.message = Some(format!(
+                    "{} is not running; cannot export comparison presets.",
+                    self.eq_host_name()
+                ));
+            }
+            KeyCode::Char('b') if self.can_apply() => self.start_benchmark(),
+            KeyCode::Char('b') => {
+                self.message = Some(format!(
+                    "Benchmarking measures through {}, which is not running.",
+                    self.eq_host_name()
+                ));
+            }
             KeyCode::Char('u') if self.save.applied().is_some() => self.roll_back(),
             KeyCode::Char('u') => {
                 self.message = Some(format!(
@@ -166,7 +186,7 @@ impl App {
             KeyCode::Char('v') if self.reviewing() => {
                 self.message = Some(
                     "Verifying plays sweeps and records them; start a new run (correctsound) \
-                     for that."
+                     or press b to benchmark all methods with the mic."
                         .into(),
                 );
             }
@@ -190,6 +210,229 @@ impl App {
             }
             KeyCode::Enter => self.quit = true,
             _ => {}
+        }
+    }
+
+    /// Exports one loudness-matched preset per [`crate::eq::CorrectionMethod`] into the EQ host
+    /// without changing autoload or the currently active preset.
+    pub(super) fn export_comparison_presets(&mut self) {
+        let [Some(l), Some(r)] = &self.measure.responses else {
+            return;
+        };
+        let all = design_all_loudness_matched(&DesignContext {
+            responses: [l, r],
+            analyses: [&self.measure.positions[0], &self.measure.positions[1]],
+            options: &self.design_options,
+        });
+        let mut names = Vec::with_capacity(all.len());
+        for (method, design) in &all {
+            let name = format!("CoSo-Cmp-{}", method.slug());
+            match self.system.save_named_preset(&design.eq, &name) {
+                Ok(_) => names.push(name),
+                Err(e) => {
+                    self.save.error = Some(format!("Exporting {name}: {e:#}"));
+                    return;
+                }
+            }
+        }
+        self.save.exported_presets = names;
+        self.save.error = None;
+    }
+
+    /// Starts measuring every [`crate::eq::CorrectionMethod`] through the EQ host in turn and
+    /// building a side-by-side summary.
+    pub(super) fn start_benchmark(&mut self) {
+        let [Some(l), Some(r)] = &self.measure.responses else {
+            return;
+        };
+        if self.audio.is_none() {
+            let (Some(mic), Some(sink)) = (self.mic().cloned(), self.sink().cloned()) else {
+                self.save.error = Some(
+                    "Need both a microphone and an output device connected to run the benchmark."
+                        .into(),
+                );
+                return;
+            };
+            self.audio = Some(self.system.audio(&mic, &sink));
+        }
+        let all = design_all_loudness_matched(&DesignContext {
+            responses: [l, r],
+            analyses: [&self.measure.positions[0], &self.measure.positions[1]],
+            options: &self.design_options,
+        });
+        if all.is_empty() {
+            return;
+        }
+        let restore_design = self
+            .save
+            .applied()
+            .and_then(|_| self.design.clone().map(Box::new));
+        self.save.benchmark = BenchmarkState::Running {
+            queue: all,
+            index: 0,
+            results: Vec::new(),
+            restore_design,
+            temp_applied: None,
+        };
+        self.save.error = None;
+        self.run_next_benchmark_method();
+    }
+
+    fn run_next_benchmark_method(&mut self) {
+        let (method, eq) = match &self.save.benchmark {
+            BenchmarkState::Running { queue, index, .. } => match queue.get(*index) {
+                Some((m, d)) => (*m, d.eq.clone()),
+                None => return,
+            },
+            _ => return,
+        };
+        let parent = match self.session() {
+            Ok(s) => s.dir().to_path_buf(),
+            Err(e) => {
+                self.save.error = Some(format!("{e:#}"));
+                self.abort_benchmark_if_running();
+                return;
+            }
+        };
+        let name = format!("CoSo-Bench-{}", method.slug());
+        match self.system.load_temporary_eq(&eq, &name, &parent) {
+            Ok(applied) => {
+                if let BenchmarkState::Running { temp_applied, .. } = &mut self.save.benchmark {
+                    *temp_applied = Some(applied);
+                }
+            }
+            Err(e) => {
+                self.save.error = Some(format!("Loading {}: {e:#}", method.label()));
+                self.abort_benchmark_if_running();
+                return;
+            }
+        }
+        // Reset simulated mic to position 0 for consistent verification across all methods.
+        if let Some(state) = self.sim_state() {
+            state.lock().expect("sim state lock poisoned").mic_position = 0;
+        }
+        self.measure.verify = [None, None];
+        self.measure.verify_analyses = [None, None];
+        self.start_sweeps(Purpose::Verify);
+        if !self.measure.running() {
+            // `pre_sweep_checks` rejected the run (e.g. mic gain off unity).
+            self.abort_benchmark_if_running();
+        }
+    }
+
+    pub(super) fn finish_benchmark_step(&mut self) {
+        let (method, design) = match &self.save.benchmark {
+            BenchmarkState::Running { queue, index, .. } => match queue.get(*index) {
+                Some((m, d)) => (*m, d.clone()),
+                None => return,
+            },
+            _ => return,
+        };
+        let ([Some(ml), Some(mr)], [Some(vl), Some(vr)], [Some(al), Some(ar)]) = (
+            &self.measure.responses,
+            &self.measure.verify,
+            &self.measure.verify_analyses,
+        ) else {
+            self.abort_benchmark_if_running();
+            return;
+        };
+
+        // Persist per-method verification CSVs into the session directory.
+        if let Some(session) = &self.session {
+            let slug = method.slug();
+            let _ = session.save_response(&format!("verify-{slug}-left"), &vl.fit);
+            let _ = session.save_response(&format!("verify-{slug}-right"), &vr.fit);
+        }
+
+        let score = evaluate_verified(method, &design, [ml, mr], [al, ar], [vl, vr]);
+        let done = if let BenchmarkState::Running {
+            queue,
+            index,
+            results,
+            ..
+        } = &mut self.save.benchmark
+        {
+            results.push(score);
+            *index += 1;
+            *index >= queue.len()
+        } else {
+            return;
+        };
+
+        if !done {
+            self.run_next_benchmark_method();
+            return;
+        }
+
+        // All methods measured: restore the EQ host and build the final summary!
+        let prev = std::mem::take(&mut self.save.benchmark);
+        let BenchmarkState::Running {
+            queue,
+            results,
+            restore_design,
+            temp_applied,
+            ..
+        } = prev
+        else {
+            return;
+        };
+        self.restore_after_benchmark(restore_design.as_deref(), temp_applied.as_ref());
+
+        let raw = if let (Some(al), Some(ar), Some(ml), Some(mr)) = (
+            self.measure.positions[0].first(),
+            self.measure.positions[1].first(),
+            self.measure.responses[0].as_ref(),
+            self.measure.responses[1].as_ref(),
+        ) {
+            let ref_design = queue
+                .first()
+                .map(|(_, d)| d)
+                .or(self.design.as_ref())
+                .expect("at least one design");
+            evaluate_raw(ref_design, [ml, mr], [al, ar])
+        } else {
+            return;
+        };
+
+        let text = summary_text(&raw, &results);
+        let summary_path = self.session().ok().and_then(|s| {
+            s.write("benchmark-summary.txt", &text).ok()?;
+            Some(s.dir().join("benchmark-summary.txt"))
+        });
+        self.save.benchmark = BenchmarkState::Done {
+            raw,
+            results,
+            summary_path,
+        };
+    }
+
+    pub(super) fn abort_benchmark_if_running(&mut self) {
+        if !self.save.benchmark.is_running() {
+            return;
+        }
+        let prev = std::mem::take(&mut self.save.benchmark);
+        if let BenchmarkState::Running {
+            restore_design,
+            temp_applied,
+            ..
+        } = prev
+        {
+            self.restore_after_benchmark(restore_design.as_deref(), temp_applied.as_ref());
+        }
+    }
+
+    fn restore_after_benchmark(
+        &mut self,
+        restore_design: Option<&Design>,
+        temp_applied: Option<&Applied>,
+    ) {
+        if let (Some(design), Some(sink)) = (restore_design, self.sink().cloned()) {
+            if let Ok(session) = self.session() {
+                let parent = session.dir().to_path_buf();
+                let _ = self.system.apply_eq(&design.eq, &parent, &sink);
+            }
+        } else if let Some(applied) = temp_applied {
+            let _ = self.system.undo_eq(applied);
         }
     }
 

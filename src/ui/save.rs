@@ -11,10 +11,17 @@ use super::graphics::Graphics;
 use super::plot::{self};
 use super::result::{both_channels_range, channel_curves};
 use super::{ACCENT, bad, ok, panel, warn};
-use crate::app::{App, InstallState, VerifyResult};
+use crate::app::{App, BenchmarkState, InstallState, VerifyResult};
 
 pub(super) fn save(frame: &mut Frame<'_>, area: Rect, app: &App, gfx: &mut Graphics) {
-    let [info, plots] = Layout::vertical([Constraint::Length(14), Constraint::Min(6)]).areas(area);
+    let info_rows = match &app.save.benchmark {
+        BenchmarkState::Done { results, .. } => {
+            (18 + results.len() as u16).min(area.height.saturating_sub(6))
+        }
+        _ => 17,
+    };
+    let [info, plots] =
+        Layout::vertical([Constraint::Length(info_rows), Constraint::Min(6)]).areas(area);
     let s = &app.save;
     let mut lines = Vec::new();
     if let Some(e) = &s.error {
@@ -138,6 +145,85 @@ fn steps(app: &App, host: &str, lines: &mut Vec<Line<'static>>) {
             &format!("roll back: {host} goes back to how it was. Or Enter keeps it and quits."),
             installed && !app.measure.running(),
         )),
+    }
+    // 4. Compare / benchmark all methods.
+    if !s.exported_presets.is_empty() {
+        lines.push(Line::from(ok(&format!(
+            "Exported {} loudness-matched presets to {host}: {}",
+            s.exported_presets.len(),
+            s.exported_presets.join(", ")
+        ))));
+    } else if !s.benchmark.is_running() {
+        lines.push(step(
+            "·",
+            "p",
+            &format!(
+                "export loudness-matched comparison presets for all methods to {host} \
+                 (keeps current autoload)"
+            ),
+            true,
+        ));
+    }
+    match &s.benchmark {
+        BenchmarkState::Idle => {
+            lines.push(step(
+                "·",
+                "b",
+                &format!(
+                    "benchmark all methods: measure each through {host} with the mic and show a summary"
+                ),
+                !app.measure.running(),
+            ));
+        }
+        BenchmarkState::Running { .. } => {
+            if let Some((i, total, method)) = s.benchmark.current() {
+                let sweep_info = match app.measure.progress() {
+                    Some((ch, p)) => format!(" ({} {:.0}%)", ch.name().to_lowercase(), p * 100.0),
+                    None => String::new(),
+                };
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "   Benchmarking {i}/{total}: {}{sweep_info}  (s stop)",
+                        method.label()
+                    ),
+                    Style::default().fg(ACCENT).bold(),
+                )));
+            }
+        }
+        BenchmarkState::Done {
+            raw,
+            results,
+            summary_path,
+        } => {
+            let saved_note = summary_path
+                .as_ref()
+                .map(|p| format!(" (saved {})", crate::paths::tilde(p)))
+                .unwrap_or_default();
+            lines.push(Line::from(ok(&format!("Benchmark complete{saved_note}:"))));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  {:<15} {:>10} {:>10} {:>11} {:>10} {:>7} {:>6}",
+                    "Method", "RMS L/R", "Bass L/R", "Peak L/R", "Decay L/R", "L-R ph", "Lat"
+                ),
+                Style::default().bold(),
+            )));
+            for row in std::iter::once(raw).chain(results.iter()) {
+                lines.push(Line::from(format!(
+                    "  {:<15} {:>4.1}/{:<4.1}dB {:>4.1}/{:<4.1}dB {:>+4.1}/{:<+4.1} {:>4.0}/{:<4.0}ms {:>5.0}° {:>4.0}ms",
+                    row.label,
+                    row.rms_target_db[0],
+                    row.rms_target_db[1],
+                    row.bass_rms_db[0],
+                    row.bass_rms_db[1],
+                    row.worst_peak_db[0],
+                    row.worst_peak_db[1],
+                    row.bass_decay_ms[0],
+                    row.bass_decay_ms[1],
+                    row.lr_bass_phase_deg,
+                    row.latency_ms,
+                )));
+            }
+        }
     }
 }
 

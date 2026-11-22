@@ -154,12 +154,56 @@ pub enum InstallState {
     RolledBack(String),
 }
 
+/// Progress of a multi-method live verification benchmark on the Save screen.
+#[derive(Debug, Clone, Default)]
+pub enum BenchmarkState {
+    #[default]
+    Idle,
+    Running {
+        queue: Vec<(crate::eq::CorrectionMethod, Design)>,
+        index: usize,
+        results: Vec<crate::eq::compare::MethodScore>,
+        /// Preset installed before the benchmark started (if any), to reload when finished.
+        restore_design: Option<Box<Design>>,
+        /// Handle returned by the temporary load, used for rollback when no preset was installed.
+        temp_applied: Option<Applied>,
+    },
+    Done {
+        raw: crate::eq::compare::MethodScore,
+        results: Vec<crate::eq::compare::MethodScore>,
+        summary_path: Option<PathBuf>,
+    },
+}
+
+impl BenchmarkState {
+    /// True while the multi-method verification benchmark is actively sweeping.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        matches!(self, Self::Running { .. })
+    }
+
+    /// Currently active `(index_1_based, total, method)` when running.
+    #[must_use]
+    pub fn current(&self) -> Option<(usize, usize, crate::eq::CorrectionMethod)> {
+        match self {
+            Self::Running { queue, index, .. } => queue
+                .get(*index)
+                .map(|(m, _)| (*index + 1, queue.len(), *m)),
+            _ => None,
+        }
+    }
+}
+
 /// Save & apply progress.
 #[derive(Debug, Clone, Default)]
 pub struct SaveState {
     pub written: Vec<PathBuf>,
     pub error: Option<String>,
     pub install: InstallState,
+    /// Names of loudness-matched comparison presets exported into the EQ host (`p`).
+    pub exported_presets: Vec<String>,
+    /// Multi-method live verification benchmark state (`b`).
+    pub benchmark: BenchmarkState,
 }
 
 impl SaveState {
@@ -593,6 +637,7 @@ impl App {
             Step::Level => self.level.stop(),
             Step::Measure | Step::Save => {
                 self.measure.cancel();
+                self.abort_benchmark_if_running();
                 self.placement = None;
             }
             _ => {}

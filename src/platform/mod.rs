@@ -206,6 +206,27 @@ pub trait System: Send {
     /// Fails if there is no EQ host, or the backup or the EQ cannot be written or loaded.
     fn apply_eq(&mut self, eq: &EqSet, backup_parent: &Path, sink: &Device) -> Result<Applied>;
 
+    /// Saves `eq` as a named preset inside the EQ host without loading it or touching
+    /// autoload (used for exporting loudness-matched comparison presets).
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is no EQ host or the preset cannot be written.
+    fn save_named_preset(&mut self, eq: &EqSet, name: &str) -> Result<PathBuf>;
+
+    /// Backs up the EQ host on the first call, writes and loads `eq` as `name` with bypass
+    /// disabled, and leaves autoload untouched (used during multi-method verification).
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is no EQ host, or the preset cannot be written or loaded.
+    fn load_temporary_eq(
+        &mut self,
+        eq: &EqSet,
+        name: &str,
+        backup_parent: &Path,
+    ) -> Result<Applied>;
+
     /// Rolls the EQ host back to how it was before the first [`Self::apply_eq`] since the
     /// app started (or since the last roll-back), which returned `applied`: the settings
     /// it had loaded, and what it loaded automatically for the output. The installed EQ
@@ -300,6 +321,19 @@ impl System for Unsupported {
     }
 
     fn apply_eq(&mut self, _eq: &EqSet, _backup_parent: &Path, _sink: &Device) -> Result<Applied> {
+        unsupported()
+    }
+
+    fn save_named_preset(&mut self, _eq: &EqSet, _name: &str) -> Result<PathBuf> {
+        unsupported()
+    }
+
+    fn load_temporary_eq(
+        &mut self,
+        _eq: &EqSet,
+        _name: &str,
+        _backup_parent: &Path,
+    ) -> Result<Applied> {
         unsupported()
     }
 

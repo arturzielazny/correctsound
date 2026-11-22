@@ -86,6 +86,8 @@ pub struct MeasureState {
     pub responses: [Option<Responses>; 2],
     /// Responses measured through EasyEffects.
     pub verify: [Option<Responses>; 2],
+    /// Raw sweep analyses of the latest verification pass (decay & phase metrics).
+    pub verify_analyses: [Option<SweepAnalysis>; 2],
     /// A problem with the last attempt, in plain language.
     pub issue: Option<String>,
     /// Sink volume when the level was set.
@@ -121,6 +123,7 @@ impl MeasureState {
             positions: [Vec::new(), Vec::new()],
             responses: [None, None],
             verify: [None, None],
+            verify_analyses: [None, None],
             issue: None,
             frozen_volume: None,
             generation: 0,
@@ -150,6 +153,7 @@ impl MeasureState {
         self.positions.iter_mut().for_each(Vec::clear);
         self.responses = [None, None];
         self.verify = [None, None];
+        self.verify_analyses = [None, None];
         self.issue = None;
         self.generation += 1;
     }
@@ -303,6 +307,7 @@ impl MeasureState {
                     scale,
                     sweep_dbfs,
                 ));
+                self.verify_analyses[c] = Some(analysis);
             }
         }
     }
@@ -421,7 +426,7 @@ impl App {
         let sink = self.sink().cloned();
         match self.measure.tick(self.system.as_mut(), sink.as_ref()) {
             Tick::Idle | Tick::Running => {}
-            Tick::Failed => {}
+            Tick::Failed => self.abort_benchmark_if_running(),
             Tick::Captured(channel, recording) => self.sweep_done(channel, &recording),
         }
     }
@@ -429,9 +434,23 @@ impl App {
     pub(super) fn sweep_done(&mut self, channel: Channel, recording: &[f32]) {
         let purpose = self.measure.purpose;
         let position = self.measure.positions[channel.index()].len();
+        let bench_slug = self
+            .save
+            .benchmark
+            .current()
+            .map(|(_, _, m)| m.slug().to_owned());
         let saved = self.session().and_then(|s| match purpose {
             Purpose::Measure => s.save_capture(channel, position, recording),
-            Purpose::Verify => s.save_verify_capture(channel, recording),
+            Purpose::Verify => match &bench_slug {
+                Some(slug) => {
+                    let ch = channel.name().to_lowercase();
+                    crate::session::write_wav(
+                        &s.dir().join(format!("verify-{slug}-{ch}-capture.wav")),
+                        recording,
+                    )
+                }
+                None => s.save_verify_capture(channel, recording),
+            },
         });
         if let Err(e) = saved {
             self.set_error(&e);
@@ -448,7 +467,11 @@ impl App {
                 }
                 if self.measure.queue.is_empty() {
                     if purpose == Purpose::Verify {
-                        self.finish_verify();
+                        if self.save.benchmark.is_running() {
+                            self.finish_benchmark_step();
+                        } else {
+                            self.finish_verify();
+                        }
                     }
                 } else {
                     self.next_sweep();
@@ -457,6 +480,7 @@ impl App {
             Err(issue) => {
                 self.measure.issue = Some(format!("{} channel: {issue}", channel.name()));
                 self.measure.queue.clear();
+                self.abort_benchmark_if_running();
             }
         }
     }

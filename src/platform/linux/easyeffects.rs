@@ -394,6 +394,36 @@ pub fn apply(
     Ok((applied, file))
 }
 
+/// Backs up live settings (if not already backed up), writes and loads a named preset with
+/// bypass off, and leaves autoload untouched (for temporary verification benchmarks).
+///
+/// # Errors
+///
+/// Fails if backup, preset write, or EasyEffects CLI loading fails.
+pub fn load_temporary(eq: &EqSet, name: &str, backup_parent: &Path) -> Result<Applied> {
+    let backup_dir = backup_parent.join("easyeffects-backup");
+    let db = config_dir().join("db");
+    if !backup_dir.exists() {
+        if db.is_dir() {
+            copy_dir(&db, &backup_dir.join("db"))?;
+        } else {
+            fs::create_dir_all(&backup_dir)?;
+        }
+    }
+    let path = write_named_preset(eq, name)?;
+    let out = cli(&["-l", name])?;
+    if out.contains("does not exist") {
+        bail!("EasyEffects did not find the preset {name}");
+    }
+    set_bypass(false)?;
+    Ok(Applied {
+        preset_name: name.to_owned(),
+        preset_path: path,
+        backup_dir,
+        autoload: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

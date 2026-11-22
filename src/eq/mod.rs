@@ -1,5 +1,6 @@
 //! Correction design: target curve, parametric EQ fitting and export.
 
+pub mod compare;
 pub mod export;
 pub mod fir;
 pub mod fit;

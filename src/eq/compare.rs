@@ -1,0 +1,476 @@
+//! Loudness-matched multi-method comparison and real-microphone verification scoring.
+//!
+//! [`design_all_loudness_matched`] builds every [`CorrectionMethod`] for the same session and
+//! trims each design's preamp so all methods match in 300–3000 Hz in-room loudness while keeping
+//! ≥ 1 dB digital headroom. [`evaluate_verified`] scores a live verification sweep through the
+//! EQ host, and [`summary_text`] formats a side-by-side table comparing every tested method.
+
+use std::fmt::Write as _;
+
+use realfft::num_complex::Complex;
+
+use super::fit::Design;
+use super::method::{CorrectionMethod, DesignContext, design_with_context};
+use super::target::DesignOptions;
+use crate::analysis::Responses;
+use crate::dsp::db_to_power;
+use crate::dsp::phase::wrap_pi;
+use crate::dsp::spectrum::{Response, grid};
+use crate::dsp::sweep::SweepAnalysis;
+
+/// Minimum digital headroom below 0 dBFS enforced across all loudness-matched presets.
+const MIN_HEADROOM_DB: f64 = 1.0;
+
+/// Designs every method in [`CorrectionMethod::ALL`] in parallel and adjusts each design's
+/// `preamp_db` so all methods produce the exact same pink-weighted 300–3000 Hz in-room level
+/// (with ≥ 1 dB digital headroom).
+#[must_use]
+pub fn design_all_loudness_matched(ctx: &DesignContext<'_>) -> Vec<(CorrectionMethod, Design)> {
+    let methods: Vec<CorrectionMethod> = CorrectionMethod::ALL.to_vec();
+    let mut designs: Vec<(CorrectionMethod, Design)> = crate::background::map(methods, |m| {
+        let opts = DesignOptions {
+            method: m,
+            ..*ctx.options
+        };
+        let m_ctx = DesignContext {
+            responses: ctx.responses,
+            analyses: ctx.analyses,
+            options: &opts,
+        };
+        (m, design_with_context(&m_ctx))
+    });
+    loudness_match_designs(&mut designs, ctx.responses);
+    designs
+}
+
+/// Adjusts `eq.preamp_db` on each design in `designs` so all share the same pink-weighted
+/// 300–3000 Hz stereo in-room loudness and every preset stays ≥ [`MIN_HEADROOM_DB`] below 0 dBFS.
+pub fn loudness_match_designs(
+    designs: &mut [(CorrectionMethod, Design)],
+    measured: [&Responses; 2],
+) {
+    if designs.is_empty() {
+        return;
+    }
+    let freqs = grid();
+    let mut loudnesses = Vec::with_capacity(designs.len());
+    let mut max_gains = Vec::with_capacity(designs.len());
+
+    for (_, d) in designs.iter() {
+        let shape_l = d.eq.shape_db(0, &freqs);
+        let shape_r = d.eq.shape_db(1, &freqs);
+        let tl = d.eq.trim_db[0];
+        let tr = d.eq.trim_db[1];
+        // Pink-weighted stereo in-room power in 300–3000 Hz (on log-spaced grid, uniform bin
+        // weights already represent equal energy per octave = pink weighting!).
+        let mut p_sum = 0.0;
+        let mut count = 0usize;
+        let mut max_g = f64::NEG_INFINITY;
+        for (i, &f) in freqs.iter().enumerate() {
+            let gl = shape_l[i] + tl;
+            let gr = shape_r[i] + tr;
+            max_g = max_g.max(gl).max(gr);
+            if (300.0..=3_000.0).contains(&f) {
+                let pl = db_to_power(measured[0].fit.at(f) + gl);
+                let pr = db_to_power(measured[1].fit.at(f) + gr);
+                p_sum += pl + pr;
+                count += 1;
+            }
+        }
+        let mid_db = if count > 0 {
+            10.0 * (p_sum / count as f64).max(1e-30).log10()
+        } else {
+            0.0
+        };
+        loudnesses.push(mid_db);
+        max_gains.push(max_g);
+    }
+
+    // Common target loudness: loudest possible such that every preset has ≥ MIN_HEADROOM_DB.
+    let target_loud = loudnesses
+        .iter()
+        .zip(&max_gains)
+        .map(|(&l, &mg)| l - mg - MIN_HEADROOM_DB)
+        .fold(f64::INFINITY, f64::min);
+
+    for ((_, d), &mid_db) in designs.iter_mut().zip(&loudnesses) {
+        let preamp = target_loud - mid_db;
+        d.eq.preamp_db = (preamp * 100.0).round() / 100.0;
+    }
+}
+
+/// Measured effectiveness metrics for one correction method (or the uncorrected room).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MethodScore {
+    /// Human label (`"Raw (no EQ)"` or [`CorrectionMethod::label`]).
+    pub label: String,
+    /// Optional method enum (`None` for the raw baseline).
+    pub method: Option<CorrectionMethod>,
+    /// Measured RMS error vs target across each channel's corrected band, dB.
+    pub rms_target_db: [f64; 2],
+    /// Measured RMS error vs target in the modal bass band (60–250 Hz), dB.
+    pub bass_rms_db: [f64; 2],
+    /// Worst positive peak above target in 30–300 Hz, dB.
+    pub worst_peak_db: [f64; 2],
+    /// Shape RMS between verification measurement and predicted curve (`None` for raw).
+    pub pred_match_db: Option<[f64; 2]>,
+    /// Longest bass modal fade time (30–200 Hz, ms to drop 20 dB), per channel.
+    pub bass_decay_ms: [f64; 2],
+    /// Median `60–120 Hz` `|L − R|` FDW phase difference (degrees), direct-sound aligned.
+    pub lr_bass_phase_deg: f64,
+    /// Processing latency in milliseconds.
+    pub latency_ms: f64,
+    /// Concise filter/kernel summary (e.g. `"14/13 bands"` or `"32768 taps"`).
+    pub detail: String,
+}
+
+/// Scores the uncorrected baseline from the first mic position's captures (same spot where
+/// verification sweeps are recorded).
+#[must_use]
+pub fn evaluate_raw(
+    reference_design: &Design,
+    measured: [&Responses; 2],
+    raw_analyses: [&SweepAnalysis; 2],
+) -> MethodScore {
+    let raw_pos: [&Response; 2] =
+        [0, 1].map(|c| measured[c].positions.first().unwrap_or(&measured[c].fit));
+    let mut rms_target_db = [0.0; 2];
+    let mut bass_rms_db = [0.0; 2];
+    let mut worst_peak_db = [0.0; 2];
+    let mut bass_decay_ms = [0.0; 2];
+    for c in 0..2 {
+        let t = &reference_design.channels[c].target;
+        let offset = level_offset(raw_pos[c], |f| t.db_at(f), |f| t.in_range(f));
+        rms_target_db[c] = band_rms(raw_pos[c], offset, |f| t.db_at(f), |f| t.in_range(f));
+        bass_rms_db[c] = band_rms(
+            raw_pos[c],
+            offset,
+            |f| t.db_at(f),
+            |f| (60.0..=250.0).contains(&f) && t.in_range(f),
+        );
+        worst_peak_db[c] = worst_peak(
+            raw_pos[c],
+            offset,
+            |f| t.db_at(f),
+            |f| (30.0..=300.0).contains(&f) && (t.in_range(f) || t.cut_only(f)),
+        );
+        bass_decay_ms[c] = worst_decay_ms(raw_analyses[c]);
+    }
+    MethodScore {
+        label: "Raw (no EQ)".into(),
+        method: None,
+        rms_target_db,
+        bass_rms_db,
+        worst_peak_db,
+        pred_match_db: None,
+        bass_decay_ms,
+        lr_bass_phase_deg: lr_bass_phase_deg(raw_analyses[0], raw_analyses[1]),
+        latency_ms: 0.0,
+        detail: "uncorrected".into(),
+    }
+}
+
+/// Scores a live verification measurement recorded through the EQ host for `method`.
+#[must_use]
+pub fn evaluate_verified(
+    method: CorrectionMethod,
+    design: &Design,
+    measured: [&Responses; 2],
+    verified_analyses: [&SweepAnalysis; 2],
+    verified_resp: [&Responses; 2],
+) -> MethodScore {
+    let mut rms_target_db = [0.0; 2];
+    let mut bass_rms_db = [0.0; 2];
+    let mut worst_peak_db = [0.0; 2];
+    let mut pred_match_db = [0.0; 2];
+    let mut bass_decay_ms = [0.0; 2];
+
+    for c in 0..2 {
+        let ch = &design.channels[c];
+        let t = &ch.target;
+        let v = &verified_resp[c].fit;
+        let offset = level_offset(v, |f| t.db_at(f), |f| t.in_range(f));
+        rms_target_db[c] = band_rms(v, offset, |f| t.db_at(f), |f| t.in_range(f));
+        bass_rms_db[c] = band_rms(
+            v,
+            offset,
+            |f| t.db_at(f),
+            |f| (60.0..=250.0).contains(&f) && t.in_range(f),
+        );
+        worst_peak_db[c] = worst_peak(
+            v,
+            offset,
+            |f| t.db_at(f),
+            |f| (30.0..=300.0).contains(&f) && (t.in_range(f) || t.cut_only(f)),
+        );
+        // Expected at first mic position: pos1 + EQ shape.
+        let first = measured[c].positions.first().unwrap_or(&measured[c].fit);
+        let eq_shape = design.eq.shape_db(c, &first.freqs);
+        let expected: Vec<f64> = first
+            .db
+            .iter()
+            .zip(&eq_shape)
+            .map(|(m, e)| m + e + design.eq.trim_db[c])
+            .collect();
+        let diffs: Vec<f64> = v
+            .freqs
+            .iter()
+            .zip(&expected)
+            .zip(&v.db)
+            .filter(|&((&f, _), _)| t.in_range(f))
+            .map(|((_, &p), &m)| m - p)
+            .collect();
+        if !diffs.is_empty() {
+            let mean = diffs.iter().sum::<f64>() / diffs.len() as f64;
+            pred_match_db[c] =
+                (diffs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / diffs.len() as f64).sqrt();
+        }
+        bass_decay_ms[c] = worst_decay_ms(verified_analyses[c]);
+    }
+
+    let detail = if let Some(fir) = &design.eq.fir {
+        format!("{} taps", fir.taps())
+    } else {
+        format!(
+            "{}/{} bands",
+            design.eq.channels[0].len(),
+            design.eq.channels[1].len()
+        )
+    };
+
+    MethodScore {
+        label: method.label().to_owned(),
+        method: Some(method),
+        rms_target_db,
+        bass_rms_db,
+        worst_peak_db,
+        pred_match_db: Some(pred_match_db),
+        bass_decay_ms,
+        lr_bass_phase_deg: lr_bass_phase_deg(verified_analyses[0], verified_analyses[1]),
+        latency_ms: design.eq.latency_ms(),
+        detail,
+    }
+}
+
+/// Formats a plain-text / Markdown comparison summary table for `benchmark-summary.txt`.
+#[must_use]
+pub fn summary_text(raw: &MethodScore, scores: &[MethodScore]) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "CorrectSound Multi-Method Verification Summary");
+    let _ = writeln!(s, "==============================================");
+    let _ = writeln!(
+        s,
+        "{:<16} | {:>11} | {:>11} | {:>11} | {:>9} | {:>11} | {:>7} | {:>7} | Filter",
+        "Method", "RMS L/R", "Bass L/R", "Peak L/R", "Pred L/R", "Decay L/R", "L-R ph", "Latency",
+    );
+    let _ = writeln!(s, "{}", "-".repeat(114));
+    for row in std::iter::once(raw).chain(scores.iter()) {
+        let pred = match row.pred_match_db {
+            Some([l, r]) => format!("{l:4.1}/{r:4.1}"),
+            None => "   —     ".to_owned(),
+        };
+        let _ = writeln!(
+            s,
+            "{:<16} | {:>4.1}/{:<4.1}dB | {:>4.1}/{:<4.1}dB | {:>+4.1}/{:<+4.1} | {:>9} | {:>4.0}/{:<4.0}ms | {:>5.0}°  | {:>5.1}ms | {}",
+            row.label,
+            row.rms_target_db[0],
+            row.rms_target_db[1],
+            row.bass_rms_db[0],
+            row.bass_rms_db[1],
+            row.worst_peak_db[0],
+            row.worst_peak_db[1],
+            pred,
+            row.bass_decay_ms[0],
+            row.bass_decay_ms[1],
+            row.lr_bass_phase_deg,
+            row.latency_ms,
+            row.detail,
+        );
+    }
+    let _ = writeln!(
+        s,
+        "\nColumns: RMS L/R = full-band RMS vs target; Bass L/R = 60–250 Hz RMS; Peak L/R = worst\n\
+         positive peak in 30–300 Hz; Pred L/R = measured vs predicted shape RMS; Decay L/R = worst\n\
+         30–200 Hz fade time (20 dB drop); L-R ph = median 60–120 Hz |L−R| FDW phase difference."
+    );
+    s
+}
+
+/// Removes the broadband level offset between `resp` and `target` over `300–3000 Hz` (falling back
+/// to `in_band` if `300–3000 Hz` is empty).
+fn level_offset(
+    resp: &Response,
+    target: impl Fn(f64) -> f64,
+    in_band: impl Fn(f64) -> bool,
+) -> f64 {
+    let mean_over = |pred: &dyn Fn(f64) -> bool| -> Option<f64> {
+        let (sum, n) = resp
+            .freqs
+            .iter()
+            .zip(&resp.db)
+            .filter(|&(&f, _)| pred(f))
+            .fold((0.0, 0usize), |(s, n), (&f, &d)| {
+                (s + (d - target(f)), n + 1)
+            });
+        (n > 0).then(|| sum / n as f64)
+    };
+    mean_over(&|f| (300.0..=3_000.0).contains(&f))
+        .or_else(|| mean_over(&in_band))
+        .unwrap_or(0.0)
+}
+
+fn band_rms(
+    resp: &Response,
+    offset: f64,
+    target: impl Fn(f64) -> f64,
+    in_band: impl Fn(f64) -> bool,
+) -> f64 {
+    let (sum, n) = resp
+        .freqs
+        .iter()
+        .zip(&resp.db)
+        .filter(|&(&f, _)| in_band(f))
+        .fold((0.0, 0usize), |(s, n), (&f, &d)| {
+            (s + (d - offset - target(f)).powi(2), n + 1)
+        });
+    if n == 0 { 0.0 } else { (sum / n as f64).sqrt() }
+}
+
+fn worst_peak(
+    resp: &Response,
+    offset: f64,
+    target: impl Fn(f64) -> f64,
+    in_band: impl Fn(f64) -> bool,
+) -> f64 {
+    resp.freqs
+        .iter()
+        .zip(&resp.db)
+        .filter(|&(&f, _)| in_band(f))
+        .map(|(&f, &d)| d - offset - target(f))
+        .fold(f64::NEG_INFINITY, f64::max)
+        .max(-99.0)
+}
+
+fn worst_decay_ms(a: &SweepAnalysis) -> f64 {
+    a.waterfall
+        .ringing(30.0)
+        .into_iter()
+        .filter(|r| r.hz <= 200.0)
+        .map(|r| r.fade_ms)
+        .fold(0.0_f64, f64::max)
+}
+
+fn lr_bass_phase_deg(left: &SweepAnalysis, right: &SweepAnalysis) -> f64 {
+    let freqs = grid();
+    let pl = &left.phase.fdw_phase_rad;
+    let pr = &right.phase.fdw_phase_rad;
+    if pl.len() != freqs.len() || pr.len() != freqs.len() {
+        return 0.0;
+    }
+    let mut diffs: Vec<f64> = freqs
+        .iter()
+        .enumerate()
+        .filter(|&(_, &f)| (60.0..=120.0).contains(&f))
+        .map(|(i, _)| {
+            let z = Complex::from_polar(1.0, pl[i]) * Complex::from_polar(1.0, -pr[i]);
+            wrap_pi(z.arg()).abs().to_degrees()
+        })
+        .collect();
+    if diffs.is_empty() {
+        return 0.0;
+    }
+    diffs.sort_by(f64::total_cmp);
+    diffs[diffs.len() / 2]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::sim::{SimBackend, SimConfig, SimState};
+    use crate::audio::{Channel, Route};
+    use crate::dsp::level::SplScale;
+    use crate::dsp::sweep::{IrWindow, Sweep, SweepParams};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn loudness_matching_aligns_all_methods_within_0_05_db_and_preserves_headroom() {
+        let config = SimConfig::default();
+        let state = Arc::new(Mutex::new(SimState::default()));
+        let backend = SimBackend::new(config.clone(), state);
+        let sweep = Sweep::new(SweepParams::default());
+        let cal = config.calibration();
+        let scale = SplScale::from_sens_factor(config.sens_factor);
+        let sig: Arc<[f32]> = sweep.samples_f32().into();
+        let make_src = |ch| {
+            crate::audio::Source::new(
+                crate::audio::Program::Once {
+                    signal: Arc::clone(&sig),
+                    pre: 24_000,
+                    post: 72_000,
+                },
+                ch,
+            )
+        };
+        let analyses = [
+            vec![
+                SweepAnalysis::analyze(
+                    &sweep,
+                    &backend.render_offline(make_src(Channel::Left), Route::Hardware),
+                    IrWindow::default(),
+                )
+                .expect("left"),
+            ],
+            vec![
+                SweepAnalysis::analyze(
+                    &sweep,
+                    &backend.render_offline(make_src(Channel::Right), Route::Hardware),
+                    IrWindow::default(),
+                )
+                .expect("right"),
+            ],
+        ];
+        let resp = [
+            crate::analysis::responses(&analyses[0], &cal, scale, sweep.params().peak_dbfs),
+            crate::analysis::responses(&analyses[1], &cal, scale, sweep.params().peak_dbfs),
+        ];
+        let opts = DesignOptions::default();
+        let all = design_all_loudness_matched(&DesignContext {
+            responses: [&resp[0], &resp[1]],
+            analyses: [&analyses[0], &analyses[1]],
+            options: &opts,
+        });
+        assert_eq!(all.len(), CorrectionMethod::ALL.len());
+
+        let freqs = grid();
+        let mut mids = Vec::new();
+        for (m, d) in &all {
+            let tl = d.eq.total_response_db(0, &freqs);
+            let tr = d.eq.total_response_db(1, &freqs);
+            let peak = tl
+                .iter()
+                .chain(&tr)
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            assert!(
+                peak <= -0.95,
+                "{m}: digital peak {peak:.2} dBFS exceeds -1 dBFS headroom"
+            );
+            let mut sum = 0.0;
+            let mut n = 0usize;
+            for (i, &f) in freqs.iter().enumerate() {
+                if (300.0..=3_000.0).contains(&f) {
+                    sum += db_to_power(resp[0].fit.at(f) + tl[i])
+                        + db_to_power(resp[1].fit.at(f) + tr[i]);
+                    n += 1;
+                }
+            }
+            mids.push(10.0 * (sum / n as f64).log10());
+        }
+        let spread = mids.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            - mids.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(
+            spread < 0.05,
+            "loudness spread across methods was {spread:.3} dB: {mids:?}"
+        );
+    }
+}

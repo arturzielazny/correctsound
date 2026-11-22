@@ -316,6 +316,39 @@ impl System for Linux {
         Ok(applied)
     }
 
+    fn save_named_preset(&mut self, eq: &EqSet, name: &str) -> Result<std::path::PathBuf> {
+        easyeffects::write_named_preset(eq, name)
+    }
+
+    fn load_temporary_eq(
+        &mut self,
+        eq: &EqSet,
+        name: &str,
+        backup_parent: &Path,
+    ) -> Result<Applied> {
+        let original_bypass = *self.original_bypass.lock().expect("bypass lock poisoned");
+        let before = match self.before_apply.take() {
+            Some(before) => before,
+            None => easyeffects::Before {
+                preset: easyeffects::last_output_preset(),
+                bypass: match original_bypass {
+                    Some(b) => Some(b),
+                    None => easyeffects::bypass()?,
+                },
+                autoload: None,
+            },
+        };
+        let applied = match easyeffects::load_temporary(eq, name, backup_parent) {
+            Ok(done) => done,
+            Err(e) => {
+                self.before_apply = Some(before);
+                return Err(e);
+            }
+        };
+        self.before_apply = Some(before);
+        Ok(applied)
+    }
+
     fn undo_eq(&mut self, applied: &Applied) -> Result<String> {
         let Some(before) = self.before_apply.take() else {
             bail!("nothing has been installed to roll back");

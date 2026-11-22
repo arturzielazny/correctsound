@@ -247,9 +247,11 @@ fn step_hints(app: &App) -> &'static str {
         }
         Step::Save if app.measure.running() => "s stop",
         Step::Save if app.save.applied().is_some() => {
-            "v verify   u roll back   Tab channels   Enter/q keep it and quit   Esc back"
+            "v verify   b benchmark all   p export presets   u roll back   Tab channels   Enter/q keep   Esc back"
         }
-        Step::Save if app.can_apply() => "a install   Tab channels   Enter/q quit   Esc back",
+        Step::Save if app.can_apply() => {
+            "a install   p export presets   b benchmark all   Tab channels   Enter/q quit   Esc back"
+        }
         Step::Save => "Tab channels   Enter/q quit   Esc back",
     }
 }

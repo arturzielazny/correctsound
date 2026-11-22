@@ -178,6 +178,40 @@ impl System for SimSystem {
         })
     }
 
+    fn save_named_preset(&mut self, eq: &EqSet, name: &str) -> Result<std::path::PathBuf> {
+        let dir = crate::paths::data_dir().join("sim-presets");
+        crate::files::create_dir_all(&dir)?;
+        let path = dir.join(format!("{name}.json"));
+        let val = if eq.is_fir() {
+            crate::eq::export::easyeffects_convolver_preset(name)
+        } else {
+            crate::eq::export::easyeffects_preset(eq)
+        };
+        crate::files::write(&path, serde_json::to_string_pretty(&val)?)?;
+        Ok(path)
+    }
+
+    fn load_temporary_eq(
+        &mut self,
+        eq: &EqSet,
+        name: &str,
+        backup_parent: &Path,
+    ) -> Result<Applied> {
+        if self.before_apply.is_none() {
+            let prev = self.lock().eq.clone();
+            self.before_apply = Some((prev, self.original_bypass.unwrap_or(self.bypass)));
+        }
+        self.lock().eq = Some(eq.clone());
+        self.bypass = false;
+        let path = backup_parent.join(format!("{name}.json"));
+        Ok(Applied {
+            preset_name: format!("{name} (simulated)"),
+            preset_path: path,
+            backup_dir: backup_parent.join("easyeffects-backup (simulated, nothing changed)"),
+            autoload: None,
+        })
+    }
+
     fn undo_eq(&mut self, applied: &Applied) -> Result<String> {
         let Some((eq, bypass)) = self.before_apply.take() else {
             anyhow::bail!("nothing has been installed to roll back");
