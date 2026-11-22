@@ -365,3 +365,80 @@ fn all_correction_methods_improve_and_verify_through_simulator() {
         }
     }
 }
+
+#[test]
+fn all_correction_methods_work_with_multiple_mic_positions_in_living_room() {
+    use correctsound::eq::{CorrectionMethod, DesignContext, design_with_context};
+
+    // Matched stereo speakers in the simulated living room (different walls, room modes and
+    // reflections per speaker, identical speaker tonality above 300 Hz).
+    let mut config = SimConfig::living_room();
+    config.rooms[1].resonances = config.rooms[0].resonances.clone();
+    let state = Arc::new(Mutex::new(SimState::default()));
+    let backend = SimBackend::new(config.clone(), Arc::clone(&state));
+    let sweep = Sweep::new(SweepParams::default());
+    let cal = config.calibration();
+    let scale = SplScale::from_sens_factor(config.sens_factor);
+
+    // Measure 3 distinct mic positions in the simulated living room so paired CV, spatial
+    // variance weights, NMP-mask aggregation, and the multi-position peak guard all run.
+    let mut analyses = [Vec::new(), Vec::new()];
+    for pos in 0..3 {
+        state.lock().expect("lock").mic_position = pos;
+        for c in Channel::BOTH {
+            analyses[c.index()].push(measure(&backend, &sweep, c, Route::Hardware));
+        }
+    }
+    let resp = [
+        responses(&analyses[0], &cal, scale, sweep.params().peak_dbfs),
+        responses(&analyses[1], &cal, scale, sweep.params().peak_dbfs),
+    ];
+    assert_eq!(resp[0].positions.len(), 3);
+    assert_eq!(resp[0].positions_two_regime.len(), 3);
+
+    let freqs = correctsound::dsp::spectrum::grid();
+    for &method in CorrectionMethod::ALL {
+        let options = DesignOptions {
+            method,
+            ..DesignOptions::default()
+        };
+        let d = design_with_context(&DesignContext {
+            responses: [&resp[0], &resp[1]],
+            analyses: [&analyses[0], &analyses[1]],
+            options: &options,
+        });
+        for c in 0..2 {
+            assert!(
+                d.channels[c].rms_after_db < d.channels[c].rms_before_db,
+                "{method} ch {c}: multi-position RMS did not improve ({:.2} -> {:.2}), filters={:?}",
+                d.channels[c].rms_before_db,
+                d.channels[c].rms_after_db,
+                d.channels[c].filters
+            );
+            let total = d.eq.total_response_db(c, &freqs);
+            let peak = total.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            assert!(
+                peak <= 0.1,
+                "{method} ch {c}: net digital gain {peak:.2} dBFS exceeds 0 dBFS"
+            );
+        }
+        match method {
+            CorrectionMethod::Classic | CorrectionMethod::TightPeq => {
+                assert!(d.channels[0].auto.is_some());
+                assert!(!d.eq.is_fir());
+            }
+            CorrectionMethod::TwoRegimePeq => {
+                assert!(!d.eq.is_fir());
+                assert!(!d.eq.channels[0].is_empty());
+            }
+            CorrectionMethod::MinPhaseFir => {
+                assert!(d.eq.is_fir());
+                assert!(d.eq.latency_ms() < 1.0);
+            }
+            CorrectionMethod::MixedPhaseFir => {
+                assert!(d.eq.is_fir());
+                assert!(d.eq.latency_ms() > 80.0);
+            }
+        }
+    }
+}

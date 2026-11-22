@@ -63,18 +63,29 @@ pub fn parse_apo(text: &str) -> Result<(f64, Vec<Filter>)> {
                 .and_then(|i| words.get(i + 1))
                 .and_then(|w| w.parse::<f64>().ok())
         };
-        let kind = if words.contains(&"PK") {
-            Some(FilterKind::Peaking)
-        } else if words.contains(&"LSC") || words.contains(&"LS") {
-            Some(FilterKind::LowShelf)
-        } else if words.contains(&"HSC") || words.contains(&"HS") {
-            Some(FilterKind::HighShelf)
+        let (kind, default_q) = if words.contains(&"PK") {
+            (Some(FilterKind::Peaking), None)
+        } else if words.contains(&"LSC") {
+            (Some(FilterKind::LowShelf), None)
+        } else if words.contains(&"LS") {
+            (
+                Some(FilterKind::LowShelf),
+                Some(std::f64::consts::FRAC_1_SQRT_2),
+            )
+        } else if words.contains(&"HSC") {
+            (Some(FilterKind::HighShelf), None)
+        } else if words.contains(&"HS") {
+            (
+                Some(FilterKind::HighShelf),
+                Some(std::f64::consts::FRAC_1_SQRT_2),
+            )
         } else if words.contains(&"AP") {
-            Some(FilterKind::AllPass)
+            (Some(FilterKind::AllPass), None)
         } else {
-            None
+            (None, None)
         };
-        match (kind, value("Fc"), value("Gain"), value("Q")) {
+        let q = value("Q").or(default_q);
+        match (kind, value("Fc"), value("Gain"), q) {
             (Some(FilterKind::AllPass), Some(freq), _, Some(q)) => {
                 filters.push(Filter::all_pass(freq, q));
             }
@@ -186,11 +197,12 @@ pub fn report(design: &Design, header: &str) -> String {
     let o = &design.options;
     let _ = writeln!(
         s,
-        "Target tilt {:.1} dB/oct, high limit {}, filters {}, method {}",
+        "Target tilt {:.1} dB/oct, high limit {}, filters {}, method {} ({})",
         o.tilt_db_per_oct,
         o.high_limit_label(),
         o.filters_label(),
-        o.method.label()
+        o.method.label(),
+        o.method.summary()
     );
     let _ = writeln!(s, "Preamp {:.1} dB", design.eq.preamp_db);
     let _ = writeln!(
@@ -339,5 +351,21 @@ mod tests {
         assert_eq!(conv["ir-width"], 100);
         assert_eq!(conv["dry"], -100.0);
         assert_eq!(conv["wet"], 0.0);
+    }
+
+    #[test]
+    fn parse_apo_accepts_slopeless_ls_and_hs() {
+        let text = "\
+Preamp: -2.0 dB
+Filter 1: ON LS Fc 100.0 Hz Gain 3.0 dB
+Filter 2: ON HS Fc 5000.0 Hz Gain -4.0 dB
+";
+        let (preamp, filters) = parse_apo(text).expect("parse LS/HS without Q");
+        assert!((preamp + 2.0).abs() < 1e-9);
+        assert_eq!(filters.len(), 2);
+        assert_eq!(filters[0].kind, FilterKind::LowShelf);
+        assert!((filters[0].q - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-9);
+        assert_eq!(filters[1].kind, FilterKind::HighShelf);
+        assert!((filters[1].q - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-9);
     }
 }

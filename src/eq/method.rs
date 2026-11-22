@@ -90,6 +90,12 @@ impl CorrectionMethod {
         }
     }
 
+    /// True when this method produces a FIR convolution kernel rather than parametric bands.
+    #[must_use]
+    pub const fn is_fir(self) -> bool {
+        matches!(self, Self::MinPhaseFir | Self::MixedPhaseFir)
+    }
+
     /// Next method in [`Self::ALL`], wrapping around.
     #[must_use]
     pub fn next(self) -> Self {

@@ -114,11 +114,7 @@ fn finish_fir_design(
     pre_delay_samples: usize,
 ) -> Design {
     let freqs = &ideal.freqs;
-    let fir = FirKernel {
-        sample_rate: SAMPLE_RATE,
-        channels: kernels,
-        pre_delay_samples,
-    };
+    let fir = FirKernel::new(SAMPLE_RATE, kernels, pre_delay_samples);
 
     let eq_curves: [Vec<f64>; 2] = [0, 1].map(|c| fir.magnitude_db(c, freqs));
     let max_gain = (0..2)
@@ -427,11 +423,7 @@ mod tests {
             "minimum-phase peak should sit at t≈0, got {peak_idx}"
         );
 
-        let fir = FirKernel {
-            sample_rate: SAMPLE_RATE,
-            channels: [ir.clone(), ir],
-            pre_delay_samples: 0,
-        };
+        let fir = FirKernel::new(SAMPLE_RATE, [ir.clone(), ir], 0);
         let got = fir.magnitude_db(0, &freqs);
         let rms = (freqs
             .iter()

@@ -639,10 +639,18 @@ fn fit(
     );
     session.write(&format!("report-{suffix}.txt"), &report)?;
     println!("{report}");
-    println!(
-        "Wrote left-/right-{suffix}.txt and CorrectSound-{suffix}.json in {}",
-        dir.display()
-    );
+    if d.eq.is_fir() {
+        println!(
+            "Wrote CorrectSound-{suffix}.irs and CorrectSound-{suffix}.json in {} \
+             (copy the .irs file into EasyEffects' irs/ folder before loading the preset).",
+            dir.display()
+        );
+    } else {
+        println!(
+            "Wrote left-/right-{suffix}.txt and CorrectSound-{suffix}.json in {}",
+            dir.display()
+        );
+    }
     Ok(())
 }
 

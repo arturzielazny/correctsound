@@ -175,16 +175,56 @@ pub fn response_db(filters: &[Filter], freqs: &[f64]) -> Vec<f64> {
 /// [`EqSet::preamp_db`] and [`EqSet::trim_db`] are applied on export and simulation via
 /// [`EqSet::exported_fir_samples`], so adjusting preamp or loudness-matching presets works
 /// identically for IIR and FIR corrections.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct FirKernel {
     pub sample_rate: u32,
     /// `[left, right]` impulse samples at [`Self::sample_rate`], equal length.
     pub channels: [Vec<f32>; 2],
     /// Main-impulse offset in samples (0 for minimum-phase; > 0 for mixed-phase).
     pub pre_delay_samples: usize,
+    /// Cached magnitude response on [`crate::dsp::spectrum::grid`] so UI redraws avoid running
+    /// two 32k-point FFTs per frame.
+    #[serde(skip)]
+    grid_mag_db: Option<[Vec<f64>; 2]>,
+}
+
+impl PartialEq for FirKernel {
+    fn eq(&self, other: &Self) -> bool {
+        self.sample_rate == other.sample_rate
+            && self.channels == other.channels
+            && self.pre_delay_samples == other.pre_delay_samples
+    }
+}
+
+impl std::fmt::Debug for FirKernel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FirKernel")
+            .field("sample_rate", &self.sample_rate)
+            .field("taps", &self.taps())
+            .field("pre_delay_samples", &self.pre_delay_samples)
+            .finish()
+    }
 }
 
 impl FirKernel {
+    /// Builds a [`FirKernel`] and precomputes its magnitude response on the standard log grid.
+    #[must_use]
+    pub fn new(sample_rate: u32, channels: [Vec<f32>; 2], pre_delay_samples: usize) -> Self {
+        let mut fir = Self {
+            sample_rate,
+            channels,
+            pre_delay_samples,
+            grid_mag_db: None,
+        };
+        let freqs = crate::dsp::spectrum::grid();
+        let cached = [
+            fir.compute_magnitude_db(0, &freqs),
+            fir.compute_magnitude_db(1, &freqs),
+        ];
+        fir.grid_mag_db = Some(cached);
+        fir
+    }
+
     /// Length of each channel's impulse response in samples.
     #[must_use]
     pub fn taps(&self) -> usize {
@@ -204,6 +244,16 @@ impl FirKernel {
     /// Magnitude response of `channel` in dB evaluated at `freqs` (without preamp or trim).
     #[must_use]
     pub fn magnitude_db(&self, channel: usize, freqs: &[f64]) -> Vec<f64> {
+        if let Some(cached) = &self.grid_mag_db
+            && cached[channel].len() == freqs.len()
+            && freqs == crate::dsp::spectrum::grid().as_slice()
+        {
+            return cached[channel].clone();
+        }
+        self.compute_magnitude_db(channel, freqs)
+    }
+
+    fn compute_magnitude_db(&self, channel: usize, freqs: &[f64]) -> Vec<f64> {
         let ir = &self.channels[channel];
         if ir.is_empty() || self.sample_rate == 0 {
             return vec![0.0; freqs.len()];

@@ -239,8 +239,14 @@ fn step_hints(app: &App) -> &'static str {
                 "Enter measure   p placement   Esc back   q quit"
             }
         }
+        Step::Result if app.reviewing() && app.design_options.method.is_fir() => {
+            "Tab channels   m method   t/T tilt   h high limit   d defaults   Enter save   q quit"
+        }
         Step::Result if app.reviewing() => {
             "Tab channels   m method   t/T tilt   h high limit   f/F filters   d defaults   Enter save   q quit"
+        }
+        Step::Result if app.design_options.method.is_fir() => {
+            "Tab channels   m method   t/T tilt   h high limit   d defaults   Enter save   Esc back"
         }
         Step::Result => {
             "Tab channels   m method   t/T tilt   h high limit   f/F filters   d defaults   Enter save   Esc back"

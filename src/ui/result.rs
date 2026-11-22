@@ -98,14 +98,18 @@ fn side_panel(frame: &mut Frame<'_>, side: Rect, app: &App, design: &Design, gfx
                 (None, None) => "auto".to_owned(),
             }
         )),
-        Line::from(format!(
-            "Filters      {:<15} (f/F)",
-            match (o.max_filters, one) {
-                (Some(n), _) => n.to_string(),
-                (None, Some(ch)) => format!("auto ({})", ch.filters.len()),
-                (None, None) => "auto".to_owned(),
-            }
-        )),
+        if design.eq.is_fir() {
+            Line::from("Filters      FIR kernel")
+        } else {
+            Line::from(format!(
+                "Filters      {:<15} (f/F)",
+                match (o.max_filters, one) {
+                    (Some(n), _) => n.to_string(),
+                    (None, Some(ch)) => format!("auto ({})", ch.filters.len()),
+                    (None, None) => "auto".to_owned(),
+                }
+            ))
+        },
         Line::from(if app.designing() {
             Span::styled("updating…", Style::default().fg(Color::DarkGray))
         } else {
@@ -207,10 +211,12 @@ fn channel_block(design: &Design, c: usize, named: bool, gfx: &Graphics) -> Vec<
         "Trim         {:.1} dB",
         design.eq.trim_db[c]
     )));
-    lines.push(Line::from(Span::styled(
-        "   Freq      Gain     Q",
-        Style::default().bold(),
-    )));
+    if !design.eq.is_fir() {
+        lines.push(Line::from(Span::styled(
+            "   Freq      Gain     Q",
+            Style::default().bold(),
+        )));
+    }
     lines
 }
 

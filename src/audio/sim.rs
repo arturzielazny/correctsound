@@ -240,7 +240,11 @@ impl SimBackend {
     }
 }
 
-/// Uniformly partitioned overlap-add FFT convolver handling arbitrary slice lengths.
+/// Uniformly partitioned overlap-add FFT convolver.
+///
+/// Streaming callers pass slices whose length is a multiple of [`BLOCK`]; a shorter tail slice
+/// is only valid as the final chunk of an offline render (`finalized` guards against reusing
+/// the convolver after a zero-padded tail).
 struct FirConvolver {
     fft: Arc<dyn RealToComplex<f64>>,
     ifft: Arc<dyn ComplexToReal<f64>>,
@@ -253,6 +257,7 @@ struct FirConvolver {
     time_buf: Vec<f64>,
     acc: Vec<Complex<f64>>,
     block_buf: Vec<f32>,
+    finalized: bool,
 }
 
 impl FirConvolver {
@@ -287,14 +292,20 @@ impl FirConvolver {
             time_buf: vec![0.0; fft_len],
             acc: vec![Complex::new(0.0, 0.0); bins],
             block_buf: vec![0.0; BLOCK],
+            finalized: false,
         }
     }
 
     fn process_slice(&mut self, buf: &mut [f32]) {
+        debug_assert!(
+            !self.finalized,
+            "FirConvolver::process_slice called again after a partial (< BLOCK) tail chunk"
+        );
         for chunk in buf.chunks_mut(BLOCK) {
             if chunk.len() == BLOCK {
                 self.process_block(chunk);
             } else {
+                self.finalized = true;
                 self.block_buf.fill(0.0);
                 self.block_buf[..chunk.len()].copy_from_slice(chunk);
                 let mut tmp = std::mem::take(&mut self.block_buf);

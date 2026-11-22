@@ -113,8 +113,9 @@ pub fn responses(
     }
 }
 
-/// Variable log-grid smoothing (1/6 oct at 350 Hz widening to 1/2 oct above 5 kHz) for FDW
-/// direct-sound spectra so treble shelving tracks speaker tonality rather than comb ripples.
+/// Variable log-grid smoothing (1/12 oct up to 350 Hz, widening to 1/3 oct at 1.2 kHz and
+/// 1/2 oct above 5 kHz) for FDW direct-sound spectra so treble shelving tracks speaker tonality
+/// rather than comb ripples.
 fn smooth_grid_variable(freqs: &[f64], db: &[f64]) -> Vec<f64> {
     let n = freqs.len();
     if n == 0 {

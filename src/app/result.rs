@@ -158,7 +158,7 @@ impl App {
                 o.high_limit_hz = HIGH_LIMIT_PRESETS[(i + 1) % HIGH_LIMIT_PRESETS.len()];
             }
             // From automatic, f/F step from the count it chose (the larger of the two).
-            KeyCode::Char('f' | 'F') => {
+            KeyCode::Char('f' | 'F') if !o.method.is_fir() => {
                 let auto = self.design.as_ref().map_or(10, |d| {
                     d.channels
                         .iter()

@@ -171,6 +171,10 @@ pub fn evaluate_raw(
 }
 
 /// Scores a live verification measurement recorded through the EQ host for `method`.
+///
+/// All methods are scored on the same 500 ms room response (`verified_resp[c].fit`) as a common
+/// yardstick; methods targeting FDW direct sound above 350 Hz (Two-Regime and FIR) intentionally
+/// leave late room reflections above 350 Hz uncorrected.
 #[must_use]
 pub fn evaluate_verified(
     method: CorrectionMethod,
@@ -289,10 +293,12 @@ pub fn summary_text(raw: &MethodScore, scores: &[MethodScore]) -> String {
     }
     let _ = writeln!(
         s,
-        "\nColumns: RMS L/R = full-band RMS vs target; Bass L/R = 60–250 Hz RMS; Peak L/R = worst\n\
-         positive peak in 30–300 Hz; Pred L/R = measured vs predicted shape RMS; Decay L/R = worst\n\
-         30–200 Hz fade time (20 dB drop); L-R ph = median 60–120 Hz |L−R| FDW phase difference\n\
-         (each speaker referenced to its own direct-sound peak; assumes a centred seat)."
+        "\nColumns: RMS L/R = full-band RMS vs target (all methods scored on the same 500 ms room\n\
+         response as a common yardstick; Two-Regime and FIR intentionally target FDW direct sound\n\
+         above 350 Hz); Bass L/R = 60–250 Hz RMS; Peak L/R = worst positive peak in 30–300 Hz;\n\
+         Pred L/R = measured vs predicted shape RMS; Decay L/R = worst 30–200 Hz fade time (20 dB\n\
+         drop); L-R ph = median 60–120 Hz |L−R| FDW phase difference (each speaker referenced to\n\
+         its own direct-sound peak; assumes a centred seat)."
     );
     s
 }
