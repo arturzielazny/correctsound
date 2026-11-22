@@ -605,12 +605,21 @@ fn fit(
         high_limit.map_or_else(|| "auto".to_owned(), |h| format!("{h:.0}")),
         filters.map_or_else(|| "auto".to_owned(), |n| n.to_string())
     );
-    session.write(&format!("left-{suffix}.txt"), &export::apo_text(&d.eq, 0))?;
-    session.write(&format!("right-{suffix}.txt"), &export::apo_text(&d.eq, 1))?;
-    session.write(
-        &format!("CorrectSound-{suffix}.json"),
-        &serde_json::to_string_pretty(&export::easyeffects_preset(&d.eq))?,
-    )?;
+    if let Some(stereo) = d.eq.exported_fir_samples() {
+        let stem = format!("CorrectSound-{suffix}");
+        correctsound::session::write_stereo_wav(&dir.join(format!("{stem}.irs")), &stereo)?;
+        session.write(
+            &format!("{stem}.json"),
+            &serde_json::to_string_pretty(&export::easyeffects_convolver_preset(&stem))?,
+        )?;
+    } else {
+        session.write(&format!("left-{suffix}.txt"), &export::apo_text(&d.eq, 0))?;
+        session.write(&format!("right-{suffix}.txt"), &export::apo_text(&d.eq, 1))?;
+        session.write(
+            &format!("CorrectSound-{suffix}.json"),
+            &serde_json::to_string_pretty(&export::easyeffects_preset(&d.eq))?,
+        )?;
+    }
     let curiosities = insights::insights(&insights::Inputs {
         responses: [&l, &r],
         analyses: [&l_runs, &r_runs],

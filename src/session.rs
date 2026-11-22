@@ -172,6 +172,36 @@ impl Session {
     }
 }
 
+/// Writes stereo 32-bit float WAV (interleaved `[left, right]`) at the app sample rate.
+/// Used for FIR convolution impulse responses (`.irs` / `.wav`).
+///
+/// # Errors
+///
+/// Fails on I/O errors or mismatched channel lengths.
+pub fn write_stereo_wav(path: &Path, channels: &[Vec<f32>; 2]) -> Result<()> {
+    if channels[0].len() != channels[1].len() {
+        bail!(
+            "stereo WAV channels have different lengths ({} vs {})",
+            channels[0].len(),
+            channels[1].len()
+        );
+    }
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: SAMPLE_RATE,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    let mut w = hound::WavWriter::new(&mut bytes, spec)?;
+    for (&l, &r) in channels[0].iter().zip(&channels[1]) {
+        w.write_sample(l)?;
+        w.write_sample(r)?;
+    }
+    w.finalize()?;
+    fs::write(path, bytes.into_inner()).with_context(|| format!("writing {}", path.display()))
+}
+
 /// Writes mono 32-bit float WAV at the app sample rate.
 ///
 /// # Errors

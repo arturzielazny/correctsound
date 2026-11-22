@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use crate::eq::EqSet;
-use crate::eq::export::easyeffects_preset;
+use crate::eq::export::{easyeffects_convolver_preset, easyeffects_preset};
 use crate::platform::Applied;
 
 /// Installed presets are named `CoSo-<sequence>-<DDMMYYYY>`, e.g. `CoSo-007-13112026`.
@@ -301,6 +301,47 @@ fn set_autoload(
     Ok(AutoloadBackup { path, had_original })
 }
 
+/// Writes `eq` as an EasyEffects output preset named `name` (plus `<name>.irs` when `eq` is
+/// a FIR kernel) without loading it or touching autoload.
+///
+/// # Errors
+///
+/// Fails if the preset or `.irs` kernel file cannot be written.
+pub fn write_named_preset(eq: &EqSet, name: &str) -> Result<PathBuf> {
+    let dir = data_dir().join("output");
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join(format!("{name}.json"));
+    let value = if let Some(stereo) = eq.exported_fir_samples() {
+        let irs_dir = data_dir().join("irs");
+        fs::create_dir_all(&irs_dir).with_context(|| format!("creating {}", irs_dir.display()))?;
+        let irs_path = irs_dir.join(format!("{name}.irs"));
+        write_stereo_irs(&irs_path, &stereo)?;
+        easyeffects_convolver_preset(name)
+    } else {
+        easyeffects_preset(eq)
+    };
+    let json = serde_json::to_string_pretty(&value)?;
+    fs::write(&path, json).with_context(|| format!("writing {}", path.display()))?;
+    Ok(path)
+}
+
+fn write_stereo_irs(path: &Path, channels: &[Vec<f32>; 2]) -> Result<()> {
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: crate::dsp::SAMPLE_RATE,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    let mut w = hound::WavWriter::new(&mut bytes, spec)?;
+    for (&l, &r) in channels[0].iter().zip(&channels[1]) {
+        w.write_sample(l)?;
+        w.write_sample(r)?;
+    }
+    w.finalize()?;
+    fs::write(path, bytes.into_inner()).with_context(|| format!("writing {}", path.display()))
+}
+
 /// Backs up the live settings, writes the preset, loads it and turns bypass off. With an
 /// `autoload` target the preset also becomes the one EasyEffects loads for that output, so
 /// it survives EasyEffects restarting without saving its state.
@@ -329,9 +370,8 @@ pub fn apply(
     }
     let dir = data_dir().join("output");
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let (name, path) = next_preset_path(&dir, chrono::Local::now().date_naive());
-    let json = serde_json::to_string_pretty(&easyeffects_preset(eq))?;
-    fs::write(&path, json).with_context(|| format!("writing {}", path.display()))?;
+    let (name, _path) = next_preset_path(&dir, chrono::Local::now().date_naive());
+    let path = write_named_preset(eq, &name)?;
     let out = cli(&["-l", &name])?;
     if out.contains("does not exist") {
         bail!("EasyEffects did not find the preset {name}");

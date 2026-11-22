@@ -6,6 +6,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 
+use realfft::num_complex::Complex;
+use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
+
 use super::scene::{Scene, ScenePath};
 use super::{AudioBackend, Channel, Route, Source, Stream};
 use crate::cal::Calibration;
@@ -234,10 +237,106 @@ impl SimBackend {
     }
 }
 
+/// Uniformly partitioned overlap-add FFT convolver handling arbitrary slice lengths.
+struct FirConvolver {
+    fft: Arc<dyn RealToComplex<f64>>,
+    ifft: Arc<dyn ComplexToReal<f64>>,
+    /// Frequency-domain kernel partitions, each of length `BLOCK + 1`.
+    parts: Vec<Vec<Complex<f64>>>,
+    /// Circular buffer of past input block spectra (`fdl.len() == parts.len()`).
+    fdl: Vec<Vec<Complex<f64>>>,
+    fdl_pos: usize,
+    overlap: Vec<f64>,
+    time_buf: Vec<f64>,
+    acc: Vec<Complex<f64>>,
+    block_buf: Vec<f32>,
+}
+
+impl FirConvolver {
+    fn new(kernel: &[f32]) -> Self {
+        let fft_len = BLOCK * 2;
+        let bins = BLOCK + 1;
+        let mut planner = RealFftPlanner::<f64>::new();
+        let fft = planner.plan_fft_forward(fft_len);
+        let ifft = planner.plan_fft_inverse(fft_len);
+        let num_parts = kernel.len().div_ceil(BLOCK).max(1);
+        let mut parts = Vec::with_capacity(num_parts);
+        let mut buf = vec![0.0; fft_len];
+        for p in 0..num_parts {
+            buf.fill(0.0);
+            let start = p * BLOCK;
+            let end = (start + BLOCK).min(kernel.len());
+            for (d, &s) in buf.iter_mut().zip(&kernel[start..end]) {
+                *d = f64::from(s);
+            }
+            let mut spec = fft.make_output_vec();
+            fft.process(&mut buf, &mut spec)
+                .expect("buffer sizes match the plan");
+            parts.push(spec);
+        }
+        Self {
+            fft,
+            ifft,
+            parts,
+            fdl: vec![vec![Complex::new(0.0, 0.0); bins]; num_parts],
+            fdl_pos: 0,
+            overlap: vec![0.0; BLOCK],
+            time_buf: vec![0.0; fft_len],
+            acc: vec![Complex::new(0.0, 0.0); bins],
+            block_buf: vec![0.0; BLOCK],
+        }
+    }
+
+    fn process_slice(&mut self, buf: &mut [f32]) {
+        for chunk in buf.chunks_mut(BLOCK) {
+            if chunk.len() == BLOCK {
+                self.process_block(chunk);
+            } else {
+                self.block_buf.fill(0.0);
+                self.block_buf[..chunk.len()].copy_from_slice(chunk);
+                let mut tmp = std::mem::take(&mut self.block_buf);
+                self.process_block(&mut tmp);
+                chunk.copy_from_slice(&tmp[..chunk.len()]);
+                self.block_buf = tmp;
+            }
+        }
+    }
+
+    fn process_block(&mut self, buf: &mut [f32]) {
+        let fft_len = BLOCK * 2;
+        self.time_buf[..BLOCK]
+            .iter_mut()
+            .zip(buf.iter())
+            .for_each(|(d, &s)| *d = f64::from(s));
+        self.time_buf[BLOCK..].fill(0.0);
+        self.fft
+            .process(&mut self.time_buf, &mut self.fdl[self.fdl_pos])
+            .expect("buffer sizes match the plan");
+        self.acc.fill(Complex::new(0.0, 0.0));
+        let n_parts = self.parts.len();
+        for (p, part) in self.parts.iter().enumerate() {
+            let idx = (self.fdl_pos + n_parts - p) % n_parts;
+            for ((a, &x), &h) in self.acc.iter_mut().zip(&self.fdl[idx]).zip(part) {
+                *a += x * h;
+            }
+        }
+        self.fdl_pos = (self.fdl_pos + 1) % n_parts;
+        self.ifft
+            .process(&mut self.acc, &mut self.time_buf)
+            .expect("buffer sizes match the plan");
+        let scale = 1.0 / fft_len as f64;
+        for (i, sample) in buf.iter_mut().enumerate().take(BLOCK) {
+            *sample = (self.time_buf[i] * scale + self.overlap[i]) as f32;
+            self.overlap[i] = self.time_buf[BLOCK + i] * scale;
+        }
+    }
+}
+
 /// Per-stream processing state.
 struct Chain {
     eq: Vec<Biquad>,
     eq_state: Vec<BiquadState>,
+    eq_fir: Option<FirConvolver>,
     eq_gain: f64,
     room: Vec<Biquad>,
     room_state: Vec<BiquadState>,
@@ -279,15 +378,26 @@ impl Chain {
     ) -> Self {
         let room = &config.rooms[channel.index()];
         let st = state.lock().expect("sim state lock poisoned").clone();
-        let (eq, eq_gain) = match (&st.eq, route) {
-            (Some(set), Route::ThroughEq) => (
-                set.channels[channel.index()]
-                    .iter()
-                    .map(crate::eq::Filter::biquad)
-                    .collect(),
-                db_to_amplitude(set.preamp_db + set.trim_db[channel.index()]),
-            ),
-            _ => (Vec::new(), 1.0),
+        let (eq, eq_fir, eq_gain) = match (&st.eq, route) {
+            (Some(set), Route::ThroughEq) => {
+                if let Some(stereo) = set.exported_fir_samples() {
+                    (
+                        Vec::new(),
+                        Some(FirConvolver::new(&stereo[channel.index()])),
+                        1.0,
+                    )
+                } else {
+                    (
+                        set.channels[channel.index()]
+                            .iter()
+                            .map(crate::eq::Filter::biquad)
+                            .collect(),
+                        None,
+                        db_to_amplitude(set.preamp_db + set.trim_db[channel.index()]),
+                    )
+                }
+            }
+            _ => (Vec::new(), None, 1.0),
         };
         let filters = room.filters();
         let scene = config
@@ -299,6 +409,7 @@ impl Chain {
             scene_at: (st.wall_m, st.mic_position),
             eq_state: vec![BiquadState::default(); eq.len()],
             eq,
+            eq_fir,
             eq_gain,
             room_state: vec![BiquadState::default(); filters.len()],
             room: filters,
@@ -361,6 +472,9 @@ impl Chain {
     }
 
     fn process(&mut self, buf: &mut [f32]) {
+        if let Some(fir) = &mut self.eq_fir {
+            fir.process_slice(buf);
+        }
         for v in buf.iter_mut() {
             let mut x = f64::from(*v) * self.eq_gain;
             for (b, s) in self.eq.iter().zip(&mut self.eq_state) {
@@ -440,5 +554,47 @@ impl AudioBackend for SimBackend {
             finished,
             Box::new(move || stop.store(true, Ordering::Release)),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fir_convolver_matches_direct_convolution_across_partitions() {
+        // Multi-partition kernel (> 2 * BLOCK taps) convolved with a multi-block signal.
+        let mut kernel = vec![0.0f32; BLOCK * 2 + 137];
+        kernel[0] = 0.5;
+        kernel[73] = -0.25;
+        kernel[BLOCK + 19] = 0.4;
+        kernel[BLOCK * 2 + 100] = -0.15;
+
+        let mut signal = vec![0.0f32; BLOCK * 4 + 50];
+        signal[10] = 1.0;
+        signal[BLOCK + 300] = -0.7;
+        signal[BLOCK * 2 + 5] = 0.3;
+
+        let mut expected = vec![0.0f64; signal.len()];
+        for (i, &x) in signal.iter().enumerate() {
+            if x == 0.0 {
+                continue;
+            }
+            for (j, &h) in kernel.iter().enumerate() {
+                if i + j < expected.len() {
+                    expected[i + j] += f64::from(x) * f64::from(h);
+                }
+            }
+        }
+
+        let mut conv = FirConvolver::new(&kernel);
+        let mut got = signal;
+        conv.process_slice(&mut got);
+        for (i, (&g, &e)) in got.iter().zip(&expected).enumerate() {
+            assert!(
+                (f64::from(g) - e).abs() < 1e-5,
+                "sample {i}: got {g}, expected {e}"
+            );
+        }
     }
 }

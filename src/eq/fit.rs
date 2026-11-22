@@ -745,6 +745,7 @@ pub fn design_with_positions(
             preamp_db,
             trim_db,
             channels: filters,
+            fir: None,
         },
         options: *options,
         imbalance_db,

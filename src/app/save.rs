@@ -28,31 +28,41 @@ impl App {
                 .unwrap_or_else(|| "unknown".into()),
             if self.simulated() { " (simulated)" } else { "" }
         );
-        let files = [
-            ("left.txt", export::apo_text(&design.eq, 0)),
-            ("right.txt", export::apo_text(&design.eq, 1)),
-            (
-                "CorrectSound.json",
-                serde_json::to_string_pretty(&export::easyeffects_preset(&design.eq))
-                    .unwrap_or_default(),
-            ),
-            (
-                "report.txt",
-                format!(
-                    "{}\n{}",
-                    export::report(&design, &header),
-                    crate::insights::text(&self.curiosities)
-                ),
-            ),
-        ];
+        let report_text = format!(
+            "{}\n{}",
+            export::report(&design, &header),
+            crate::insights::text(&self.curiosities)
+        );
         let responses = self.measure.responses.clone();
         let result = (|| -> Result<Vec<PathBuf>> {
             let session = self.session()?;
             let mut written = Vec::new();
-            for (name, text) in &files {
-                session.write(name, text)?;
-                written.push(session.dir().join(name));
+            if let Some(stereo) = design.eq.exported_fir_samples() {
+                let irs_path = session.dir().join("CorrectSound.irs");
+                crate::session::write_stereo_wav(&irs_path, &stereo)?;
+                written.push(irs_path);
+                let json = serde_json::to_string_pretty(&export::easyeffects_convolver_preset(
+                    "CorrectSound",
+                ))
+                .unwrap_or_default();
+                session.write("CorrectSound.json", &json)?;
+                written.push(session.dir().join("CorrectSound.json"));
+            } else {
+                for (name, text) in [
+                    ("left.txt", export::apo_text(&design.eq, 0)),
+                    ("right.txt", export::apo_text(&design.eq, 1)),
+                    (
+                        "CorrectSound.json",
+                        serde_json::to_string_pretty(&export::easyeffects_preset(&design.eq))
+                            .unwrap_or_default(),
+                    ),
+                ] {
+                    session.write(name, &text)?;
+                    written.push(session.dir().join(name));
+                }
             }
+            session.write("report.txt", &report_text)?;
+            written.push(session.dir().join("report.txt"));
             for (c, r) in responses.iter().enumerate() {
                 if let Some(r) = r {
                     let name = if c == 0 {

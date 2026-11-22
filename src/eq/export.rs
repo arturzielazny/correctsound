@@ -154,6 +154,30 @@ pub fn easyeffects_preset(eq: &EqSet) -> Value {
     })
 }
 
+/// An EasyEffects 8.x output preset running the Convolver plugin on `kernel_name`.
+///
+/// `kernel_name` is the filename stem of `<kernel_name>.irs` inside EasyEffects' `irs/`
+/// directory. Autogain is disabled so our preamp and loudness matching remain exact.
+#[must_use]
+pub fn easyeffects_convolver_preset(kernel_name: &str) -> Value {
+    json!({
+        "output": {
+            "blocklist": [],
+            "plugins_order": ["convolver#0"],
+            "convolver#0": {
+                "autogain": false,
+                "bypass": false,
+                "dry": -100.0,
+                "input-gain": 0.0,
+                "ir-width": 100,
+                "kernel-name": kernel_name,
+                "output-gain": 0.0,
+                "wet": 0.0,
+            }
+        }
+    })
+}
+
 /// Human-readable summary of the design.
 #[must_use]
 pub fn report(design: &Design, header: &str) -> String {
@@ -203,6 +227,15 @@ pub fn report(design: &Design, header: &str) -> String {
                 "  {} filters chosen automatically; correctable error (dB) by count: {}",
                 auto.chosen,
                 curve.join(" ")
+            );
+        }
+        if let Some(fir) = &design.eq.fir {
+            let _ = writeln!(
+                s,
+                "  FIR kernel: {} taps at {} Hz ({:.1} ms latency)",
+                fir.taps(),
+                fir.sample_rate,
+                fir.latency_ms()
             );
         }
         for (i, f) in ch.filters.iter().enumerate() {
@@ -258,6 +291,7 @@ mod tests {
                     Filter::all_pass(90.0, 1.2),
                 ],
             ],
+            fir: None,
         }
     }
 
@@ -293,5 +327,17 @@ mod tests {
         assert_eq!(eq["right"]["band1"]["gain"], 0.0);
         assert_eq!(eq["left"]["band0"]["mode"], "APO (DR)");
         assert_eq!(p["output"]["plugins_order"][0], "equalizer#0");
+    }
+
+    #[test]
+    fn convolver_preset_disables_autogain_and_points_to_kernel_name() {
+        let p = easyeffects_convolver_preset("CoSo-001-22112026");
+        let conv = &p["output"]["convolver#0"];
+        assert_eq!(p["output"]["plugins_order"][0], "convolver#0");
+        assert_eq!(conv["kernel-name"], "CoSo-001-22112026");
+        assert_eq!(conv["autogain"], false);
+        assert_eq!(conv["ir-width"], 100);
+        assert_eq!(conv["dry"], -100.0);
+        assert_eq!(conv["wet"], 0.0);
     }
 }

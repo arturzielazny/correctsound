@@ -26,10 +26,14 @@ pub(super) fn result(frame: &mut Frame<'_>, area: Rect, app: &App, gfx: &mut Gra
     let [plots, side] =
         Layout::horizontal([Constraint::Min(40), Constraint::Length(38)]).areas(area);
     let eq_curves_of = |c: usize| {
-        filter_curves(
-            &design.channels[c].filters,
-            design.eq.trim_db[c] + design.eq.preamp_db,
-        )
+        if design.eq.is_fir() {
+            fir_curves(&design.eq, c)
+        } else {
+            filter_curves(
+                &design.channels[c].filters,
+                design.eq.trim_db[c] + design.eq.preamp_db,
+            )
+        }
     };
     // Both channels' ranges, so Tab keeps the scale and side by side they compare.
     let (left, right) = (eq_curves_of(0).1, eq_curves_of(1).1);
@@ -150,7 +154,12 @@ fn side_panel(frame: &mut Frame<'_>, side: Rect, app: &App, design: &Design, gfx
                 Style::default().fg(Color::Gray),
             )));
         }
-        if filters.is_empty() {
+        if let Some(fir) = &design.eq.fir {
+            lines.push(Line::from(Span::styled(
+                format!("  FIR {} taps ({:.1} ms)", fir.taps(), fir.latency_ms()),
+                Style::default().fg(Color::Cyan),
+            )));
+        } else if filters.is_empty() {
             lines.push(Line::from("  (no correction needed)"));
         }
     }
@@ -210,10 +219,9 @@ pub(super) fn channel_curves(app: &App, c: usize, with_verify: bool) -> Vec<Curv
     let (Some(design), Some(r)) = (&app.design, &app.measure.responses[c]) else {
         return Vec::new();
     };
-    let ch = &design.channels[c];
     let display = &r.display;
     let target = design.display_target(c);
-    let eq = response_db(&ch.filters, &display.freqs);
+    let eq = design.eq.shape_db(c, &display.freqs);
     let predicted: Vec<f64> = display
         .db
         .iter()
@@ -275,6 +283,24 @@ pub(super) fn filter_curves(
         &freqs,
         &total,
     ));
+    let range = ((lo / 3.0).floor() * 3.0, (hi / 3.0).ceil() * 3.0);
+    (curves, range)
+}
+
+/// Whole FIR equalizer curve (including preamp and channel trim) on the log grid.
+fn fir_curves(eq: &crate::eq::EqSet, channel: usize) -> (Vec<Curve>, (f64, f64)) {
+    let freqs = crate::dsp::spectrum::grid();
+    let total = eq.total_response_db(channel, &freqs);
+    let (lo, hi) = total
+        .iter()
+        .copied()
+        .fold((-6.0f64, 6.0f64), |(lo, hi), d| (lo.min(d), hi.max(d)));
+    let curves = vec![Curve::new(
+        "whole FIR with preamp",
+        Series::Eq,
+        &freqs,
+        &total,
+    )];
     let range = ((lo / 3.0).floor() * 3.0, (hi / 3.0).ceil() * 3.0);
     (curves, range)
 }
