@@ -14,7 +14,6 @@ use correctsound::audio::Channel;
 use correctsound::dsp::level::SplScale;
 use correctsound::dsp::sweep::{IrWindow, Sweep, SweepAnalysis, SweepParams};
 use correctsound::eq::export;
-use correctsound::eq::fit::design_with_positions;
 use correctsound::eq::target::DesignOptions;
 use correctsound::insights;
 use correctsound::session::{Session, read_wav};
@@ -117,6 +116,9 @@ enum Command {
         /// Filters per channel, 1–20 (default: chosen per channel).
         #[arg(long)]
         filters: Option<usize>,
+        /// Correction algorithm (default: classic).
+        #[arg(long, default_value = "classic")]
+        method: correctsound::eq::CorrectionMethod,
     },
 }
 
@@ -151,7 +153,15 @@ fn main() -> Result<()> {
             tilt,
             high_limit,
             filters,
-        }) => fit(&session, tilt, high_limit, filters, cli.cal_file.as_deref()),
+            method,
+        }) => fit(
+            &session,
+            tilt,
+            high_limit,
+            filters,
+            method,
+            cli.cal_file.as_deref(),
+        ),
         None => wizard(
             Options {
                 simulate: cli.simulate,
@@ -531,6 +541,7 @@ fn fit(
     tilt: f64,
     high_limit: Option<f64>,
     filters: Option<usize>,
+    method: correctsound::eq::CorrectionMethod,
     cal_override: Option<&std::path::Path>,
 ) -> Result<()> {
     if filters.is_some_and(|n| !(1..=20).contains(&n)) {
@@ -582,8 +593,13 @@ fn fit(
         tilt_db_per_oct: tilt,
         high_limit_hz: high_limit,
         max_filters: filters,
+        method,
     };
-    let d = design_with_positions([&l.fit, &r.fit], [&l.positions, &r.positions], &options);
+    let d = correctsound::eq::design_with_context(&correctsound::eq::DesignContext {
+        responses: [&l, &r],
+        analyses: [&l_runs, &r_runs],
+        options: &options,
+    });
     let suffix = format!(
         "tilt{tilt:+.2}_hi{}_n{}",
         high_limit.map_or_else(|| "auto".to_owned(), |h| format!("{h:.0}")),

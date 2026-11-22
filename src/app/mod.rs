@@ -265,6 +265,8 @@ pub struct App {
 
     pub design_options: DesignOptions,
     pub design: Option<Design>,
+    /// Shared measurement snapshot for background design jobs, tagged by measurement generation.
+    design_snapshot: Option<(u64, Arc<result::DesignSnapshot>)>,
     /// A design being worked out in the background after a key changed the options, tagged
     /// with the measurement generation it was started from.
     design_job: Option<Receiver<(u64, Design)>>,
@@ -409,6 +411,7 @@ impl App {
             placement: None,
             design_options: DesignOptions::default(),
             design: None,
+            design_snapshot: None,
             design_job: None,
             designs_run: 0,
             room_job: None,

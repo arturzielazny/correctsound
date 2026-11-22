@@ -81,6 +81,7 @@ fn side_panel(frame: &mut Frame<'_>, side: Rect, app: &App, design: &Design, gfx
     // What "auto" chose is shown for one channel; for both, each channel's block has it.
     let o = &app.design_options;
     let mut lines = vec![
+        Line::from(format!("Method       {:<15} (m)", o.method.label())),
         Line::from(format!(
             "Tilt         {:+.2} dB/oct  (t/T)",
             o.tilt_db_per_oct

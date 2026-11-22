@@ -107,6 +107,7 @@ fn design_improves_response_within_constraints() {
         tilt_db_per_oct: -0.5,
         high_limit_hz: Some(10_000.0),
         max_filters: Some(10),
+        ..DesignOptions::default()
     };
     let start = std::time::Instant::now();
     let d = design([&measured[0].fit, &measured[1].fit], &options);

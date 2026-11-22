@@ -240,10 +240,10 @@ fn step_hints(app: &App) -> &'static str {
             }
         }
         Step::Result if app.reviewing() => {
-            "Tab channels   t/T tilt   h high limit   f/F filters   d defaults   Enter save   q quit"
+            "Tab channels   m method   t/T tilt   h high limit   f/F filters   d defaults   Enter save   q quit"
         }
         Step::Result => {
-            "Tab channels   t/T tilt   h high limit   f/F filters   d defaults   Enter save   Esc back"
+            "Tab channels   m method   t/T tilt   h high limit   f/F filters   d defaults   Enter save   Esc back"
         }
         Step::Save if app.measure.running() => "s stop",
         Step::Save if app.save.applied().is_some() => {

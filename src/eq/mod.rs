@@ -2,7 +2,10 @@
 
 pub mod export;
 pub mod fit;
+pub mod method;
 pub mod target;
+
+pub use method::{CorrectionMethod, DesignContext, design_with_context};
 
 use serde::{Deserialize, Serialize};
 

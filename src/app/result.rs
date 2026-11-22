@@ -1,10 +1,20 @@
 //! Step 4: designing the equalizer from the measurement, and the keys that change it.
 
+use std::sync::Arc;
+
 use super::keys::KeyCode;
 use super::{App, Step};
-use crate::dsp::spectrum::Response;
-use crate::eq::fit::{Design, design_with_positions};
+use crate::analysis::Responses;
+use crate::dsp::sweep::SweepAnalysis;
+use crate::eq::fit::Design;
+use crate::eq::method::{DesignContext, design_with_context};
 use crate::eq::target::{DesignOptions, HIGH_LIMIT_PRESETS};
+
+/// Owned measurements shared with background design jobs without copying per key press.
+pub(super) struct DesignSnapshot {
+    responses: [Responses; 2],
+    analyses: [Vec<SweepAnalysis>; 2],
+}
 
 impl App {
     /// Works the design out now, for the current measurement and options: on entering the
@@ -82,14 +92,28 @@ impl App {
         self.design_job.is_some()
     }
 
-    /// What a design is made from, owned so it can be worked out on another thread.
-    fn design_inputs(&self) -> Option<DesignInputs> {
-        let [Some(l), Some(r)] = &self.measure.responses else {
-            return None;
+    /// What a design is made from, sharing the measurement snapshot across option tweaks.
+    fn design_inputs(&mut self) -> Option<DesignInputs> {
+        let generation = self.measure.generation;
+        let snapshot = match &self.design_snapshot {
+            Some((g, snap)) if *g == generation => Arc::clone(snap),
+            _ => {
+                let [Some(l), Some(r)] = &self.measure.responses else {
+                    return None;
+                };
+                let snap = Arc::new(DesignSnapshot {
+                    responses: [l.clone(), r.clone()],
+                    analyses: [
+                        self.measure.positions[0].clone(),
+                        self.measure.positions[1].clone(),
+                    ],
+                });
+                self.design_snapshot = Some((generation, Arc::clone(&snap)));
+                snap
+            }
         };
         Some(DesignInputs {
-            fit: [l.fit.clone(), r.fit.clone()],
-            positions: [l.positions.clone(), r.positions.clone()],
+            snapshot,
             options: self.design_options,
         })
     }
@@ -122,6 +146,8 @@ impl App {
                 self.show_next_channels();
                 return;
             }
+            KeyCode::Char('m') => o.method = o.method.next(),
+            KeyCode::Char('M') => o.method = o.method.prev(),
             KeyCode::Char('t') => o.tilt_db_per_oct = (o.tilt_db_per_oct - 0.25).max(-1.5),
             KeyCode::Char('T') => o.tilt_db_per_oct = (o.tilt_db_per_oct + 0.25).min(0.0),
             KeyCode::Char('h') => {
@@ -162,17 +188,16 @@ impl App {
 
 /// The measurement and options a design is made from.
 struct DesignInputs {
-    fit: [Response; 2],
-    positions: [Vec<Response>; 2],
+    snapshot: Arc<DesignSnapshot>,
     options: DesignOptions,
 }
 
 impl DesignInputs {
     fn design(&self) -> Design {
-        design_with_positions(
-            [&self.fit[0], &self.fit[1]],
-            [&self.positions[0], &self.positions[1]],
-            &self.options,
-        )
+        design_with_context(&DesignContext {
+            responses: [&self.snapshot.responses[0], &self.snapshot.responses[1]],
+            analyses: [&self.snapshot.analyses[0], &self.snapshot.analyses[1]],
+            options: &self.options,
+        })
     }
 }

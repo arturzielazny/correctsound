@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::method::CorrectionMethod;
 use crate::dsp::spectrum::{
     GRID_HIGH_HZ, GRID_LOW_HZ, POINTS_PER_OCTAVE, Response, octave_average_db,
 };
@@ -15,6 +16,9 @@ pub struct DesignOptions {
     pub high_limit_hz: Option<f64>,
     /// Filters per channel; `None`: chosen per channel (see `fit::fit_auto`).
     pub max_filters: Option<usize>,
+    /// Correction algorithm to run.
+    #[serde(default)]
+    pub method: CorrectionMethod,
 }
 
 impl Default for DesignOptions {
@@ -25,6 +29,7 @@ impl Default for DesignOptions {
             tilt_db_per_oct: -0.5,
             high_limit_hz: None,
             max_filters: None,
+            method: CorrectionMethod::default(),
         }
     }
 }
