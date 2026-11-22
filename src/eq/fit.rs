@@ -99,14 +99,57 @@ impl Grid {
     }
 }
 
-/// Clamps a filter into the allowed parameter space.
+/// Fitter parameter bounds and selection rules: [`CLASSIC_LIMITS`] keeps the original
+/// behaviour bit-for-bit, while [`TIGHT_LIMITS`] raises the bass cut caps and fixes the
+/// cross-validation standard-error pairing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FitLimits {
+    /// Deepest cut a single filter may make, dB (negative).
+    pub gain_min: f64,
+    /// Maximum Q for cuts below [`Q_SPLIT_HZ`].
+    pub q_max_low: f64,
+    /// Largest filter count tried by automatic selection.
+    pub auto_max_filters: usize,
+    /// When true, the one-standard-error rule uses the paired difference `e_i[k] - e_i[best]`
+    /// across mic positions so baseline null variance does not stop fitting early.
+    pub paired_cv: bool,
+    /// When true, [`merge_duplicates`] refuses to merge filters whose summed gain would clip
+    /// against `[gain_min, GAIN_MAX]`.
+    pub guard_merge_gain: bool,
+}
+
+/// Original CorrectSound limits (used by [`super::CorrectionMethod::Classic`]).
+pub const CLASSIC_LIMITS: FitLimits = FitLimits {
+    gain_min: GAIN_MIN,
+    q_max_low: Q_MAX_LOW,
+    auto_max_filters: AUTO_MAX_FILTERS,
+    paired_cv: false,
+    guard_merge_gain: false,
+};
+
+/// Tightened PEQ limits: deeper cuts (−24 dB), sharper cut-only bass Q (≤ 20), paired CV,
+/// merge-gain guard, and up to 20 automatic bands.
+pub const TIGHT_LIMITS: FitLimits = FitLimits {
+    gain_min: -24.0,
+    q_max_low: 20.0,
+    auto_max_filters: 20,
+    paired_cv: true,
+    guard_merge_gain: true,
+};
+
+/// Clamps a filter into the allowed parameter space under classic limits.
+#[cfg(test)]
 fn constrain(f: &mut Filter, target: &Target) {
+    constrain_with(f, target, CLASSIC_LIMITS);
+}
+
+fn constrain_with(f: &mut Filter, target: &Target, limits: FitLimits) {
     let lo = target.cut_floor_hz();
     let hi = target.high_hz.max(lo);
     f.freq = f.freq.clamp(lo, hi);
-    f.gain = f.gain.clamp(GAIN_MIN, GAIN_MAX);
+    f.gain = f.gain.clamp(limits.gain_min, GAIN_MAX);
     let mut q_max = if f.freq < Q_SPLIT_HZ {
-        Q_MAX_LOW
+        limits.q_max_low
     } else if f.freq < TREBLE_HZ {
         Q_MAX_HIGH
     } else {
@@ -140,6 +183,7 @@ struct Problem<'a> {
     /// [`boost_cap_db`] on every grid point.
     boost_cap: Vec<f64>,
     target: &'a Target,
+    limits: FitLimits,
 }
 
 impl Problem<'_> {
@@ -172,7 +216,18 @@ impl Problem<'_> {
 /// Fits up to `max_filters` peaking filters to `measured` (fit-smoothed) against `target`.
 #[must_use]
 pub fn fit(measured: &Response, target: &Target, max_filters: usize) -> Vec<Filter> {
-    fit_problem(&problem(measured, target), max_filters)
+    fit_with_limits(measured, target, max_filters, CLASSIC_LIMITS)
+}
+
+/// Fits up to `max_filters` peaking filters under `limits`.
+#[must_use]
+pub fn fit_with_limits(
+    measured: &Response,
+    target: &Target,
+    max_filters: usize,
+    limits: FitLimits,
+) -> Vec<Filter> {
+    fit_problem(&problem_with(measured, target, limits), max_filters)
 }
 
 /// Largest filter count the automatic choice tries.
@@ -212,10 +267,11 @@ pub struct AutoChoice {
 /// final refinement differs, and those run in parallel. The result is exactly what fitting
 /// each count on its own gives, at a sixth of the work.
 fn fit_all(p: &Problem<'_>) -> Vec<Vec<Filter>> {
-    let seeded = seeds(p, AUTO_MAX_FILTERS);
+    let cap = p.limits.auto_max_filters;
+    let seeded = seeds(p, cap);
     // Placing stops early when nothing is left worth correcting: every larger count starts
     // from the last placement.
-    let starts: Vec<Vec<Filter>> = (1..=AUTO_MAX_FILTERS)
+    let starts: Vec<Vec<Filter>> = (1..=cap)
         .map(|n| {
             seeded
                 .get(n - 1)
@@ -268,7 +324,18 @@ pub fn fit_auto(
     target: &Target,
     positions: &[Response],
 ) -> (Vec<Filter>, AutoChoice) {
-    let p = problem(measured, target);
+    fit_auto_with_limits(measured, target, positions, CLASSIC_LIMITS)
+}
+
+/// [`fit_auto`] with explicit [`FitLimits`].
+#[must_use]
+pub fn fit_auto_with_limits(
+    measured: &Response,
+    target: &Target,
+    positions: &[Response],
+    limits: FitLimits,
+) -> (Vec<Filter>, AutoChoice) {
+    let p = problem_with(measured, target, limits);
     // The fit itself and every cross-validation fold are independent: all at once.
     let folds = if positions.len() >= 2 {
         positions.len()
@@ -287,8 +354,8 @@ pub fn fit_auto(
                 .map(|(_, r)| r)
                 .collect();
             let training = power_mean(&others);
-            let fold_fits = fit_all(&problem(&training, target));
-            let test = problem(&positions[held], target);
+            let fold_fits = fit_all(&problem_with(&training, target, limits));
+            let test = problem_with(&positions[held], target, limits);
             Work::Errors(
                 fold_fits
                     .iter()
@@ -312,37 +379,42 @@ pub fn fit_auto(
         .map(|f| p.rms(&response_db(f, p.freqs)))
         .collect();
 
+    let cap = limits.auto_max_filters;
     let (chosen, method, curve) = if positions.len() >= 2 {
         // errors[fold][count]
         let errors = fold_errors;
         let folds = errors.len() as f64;
-        let mean: Vec<f64> = (0..=AUTO_MAX_FILTERS)
+        let mean: Vec<f64> = (0..=cap)
             .map(|k| errors.iter().map(|e| e[k]).sum::<f64>() / folds)
             .collect();
         let best = (0..mean.len())
             .min_by(|&a, &b| mean[a].total_cmp(&mean[b]))
             .unwrap_or(0);
-        let spread = (errors
-            .iter()
-            .map(|e| (e[best] - mean[best]).powi(2))
-            .sum::<f64>()
-            / (folds - 1.0).max(1.0))
-        .sqrt();
-        let se = (spread / folds.sqrt()).max(MIN_STANDARD_ERROR_DB);
-        let chosen = (0..=best)
-            .find(|&k| mean[k] <= mean[best] + se)
-            .unwrap_or(best);
+        let chosen = if limits.paired_cv {
+            choose_cv_paired(&errors, &mean, best)
+        } else {
+            let spread = (errors
+                .iter()
+                .map(|e| (e[best] - mean[best]).powi(2))
+                .sum::<f64>()
+                / (folds - 1.0).max(1.0))
+            .sqrt();
+            let se = (spread / folds.sqrt()).max(MIN_STANDARD_ERROR_DB);
+            (0..=best)
+                .find(|&k| mean[k] <= mean[best] + se)
+                .unwrap_or(best)
+        };
         let method = AutoMethod::CrossValidated {
             positions: positions.len(),
         };
         (chosen, method, mean)
     } else {
-        let (e0, emin) = (training_error[0], training_error[AUTO_MAX_FILTERS]);
+        let (e0, emin) = (training_error[0], training_error[cap]);
         let goal = e0 - KNEE_SHARE * (e0 - emin);
         let chosen = training_error
             .iter()
             .position(|&e| e <= goal + 1e-9)
-            .unwrap_or(AUTO_MAX_FILTERS);
+            .unwrap_or(cap);
         (chosen, AutoMethod::Knee, training_error)
     };
     let filters = std::mem::take(&mut fits[chosen]);
@@ -355,8 +427,32 @@ pub fn fit_auto(
     (filters, choice)
 }
 
+/// One-standard-error rule using the paired fold-by-fold improvement `d_i = e_i[k] - e_i[best]`
+/// so constant per-position null differences cancel out.
+fn choose_cv_paired(errors: &[Vec<f64>], mean: &[f64], best: usize) -> usize {
+    let folds = errors.len() as f64;
+    (0..=best)
+        .find(|&k| {
+            let mean_diff = mean[k] - mean[best];
+            let spread = (errors
+                .iter()
+                .map(|e| ((e[k] - e[best]) - mean_diff).powi(2))
+                .sum::<f64>()
+                / (folds - 1.0).max(1.0))
+            .sqrt();
+            let se = (spread / folds.sqrt()).max(MIN_STANDARD_ERROR_DB);
+            mean_diff <= se
+        })
+        .unwrap_or(best)
+}
+
 /// The fitting problem for `measured` against `target`.
+#[cfg(test)]
 fn problem<'a>(measured: &'a Response, target: &'a Target) -> Problem<'a> {
+    problem_with(measured, target, CLASSIC_LIMITS)
+}
+
+fn problem_with<'a>(measured: &'a Response, target: &'a Target, limits: FitLimits) -> Problem<'a> {
     let freqs = &measured.freqs;
     Problem {
         freqs,
@@ -398,6 +494,7 @@ fn problem<'a>(measured: &'a Response, target: &'a Target) -> Problem<'a> {
             })
             .collect(),
         target,
+        limits,
     }
 }
 
@@ -410,9 +507,10 @@ fn fit_problem(problem: &Problem<'_>, max_filters: usize) -> Vec<Filter> {
 /// to what the EQ program stores.
 fn finish(problem: &Problem<'_>, mut filters: Vec<Filter>) -> Vec<Filter> {
     let target = problem.target;
+    let limits = problem.limits;
     refine(problem, &mut filters, 400);
     let before = filters.len();
-    merge_duplicates(&mut filters, target);
+    merge_duplicates(&mut filters, target, limits);
     filters.retain(|f| f.gain.abs() >= MIN_ABS_GAIN);
     if filters.len() != before {
         refine(problem, &mut filters, 100);
@@ -422,7 +520,7 @@ fn finish(problem: &Problem<'_>, mut filters: Vec<Filter>) -> Vec<Filter> {
         .iter()
         .map(|f| {
             let mut r = f.rounded();
-            constrain(&mut r, target);
+            constrain_with(&mut r, target, limits);
             r.rounded()
         })
         .collect();
@@ -431,15 +529,21 @@ fn finish(problem: &Problem<'_>, mut filters: Vec<Filter>) -> Vec<Filter> {
 }
 
 /// Merges filters that converged onto the same spot (within 1/24 octave and 10% Q).
-fn merge_duplicates(filters: &mut Vec<Filter>, target: &Target) {
+fn merge_duplicates(filters: &mut Vec<Filter>, target: &Target, limits: FitLimits) {
     let mut i = 0;
     while i < filters.len() {
         let mut j = i + 1;
         while j < filters.len() {
             let (a, b) = (filters[i], filters[j]);
-            if (a.freq / b.freq).log2().abs() < 1.0 / 24.0 && (a.q / b.q - 1.0).abs() < 0.1 {
-                filters[i].gain = a.gain + b.gain;
-                constrain(&mut filters[i], target);
+            let summed = a.gain + b.gain;
+            let fits_gain =
+                !limits.guard_merge_gain || (limits.gain_min..=GAIN_MAX).contains(&summed);
+            if fits_gain
+                && (a.freq / b.freq).log2().abs() < 1.0 / 24.0
+                && (a.q / b.q - 1.0).abs() < 0.1
+            {
+                filters[i].gain = summed;
+                constrain_with(&mut filters[i], target, limits);
                 filters.remove(j);
             } else {
                 j += 1;
@@ -486,7 +590,7 @@ fn seed_one(
             continue;
         }
         let mut filter = Filter::peaking(p.freqs[centre], -peak, q);
-        constrain(&mut filter, p.target);
+        constrain_with(&mut filter, p.target, p.limits);
         return Some(filter);
     }
 }
@@ -589,7 +693,7 @@ fn refine(p: &Problem<'_>, filters: &mut [Filter], max_rounds: usize) {
                         1 => f.gain += s,
                         _ => f.q *= 2f64.powf(s),
                     }
-                    constrain(&mut f, p.target);
+                    constrain_with(&mut f, p.target, p.limits);
                     if f == filters[k] {
                         continue;
                     }
@@ -673,13 +777,25 @@ pub fn design_with_positions(
     positions: [&[Response]; 2],
     options: &DesignOptions,
 ) -> Design {
+    design_with_limits(fit_resp, positions, options, CLASSIC_LIMITS)
+}
+
+/// [`design_with_positions`] under explicit [`FitLimits`].
+#[must_use]
+pub fn design_with_limits(
+    fit_resp: [&Response; 2],
+    positions: [&[Response]; 2],
+    options: &DesignOptions,
+    limits: FitLimits,
+) -> Design {
     let targets: [Target; 2] = [0, 1].map(|c| Target::for_response(fit_resp[c], options));
     let fitted = crate::background::map(vec![0, 1], |c: usize| {
         let target = &targets[c];
         match options.max_filters {
-            Some(n) => (fit(fit_resp[c], target, n), None),
+            Some(n) => (fit_with_limits(fit_resp[c], target, n, limits), None),
             None => {
-                let (filters, choice) = fit_auto(fit_resp[c], target, positions[c]);
+                let (filters, choice) =
+                    fit_auto_with_limits(fit_resp[c], target, positions[c], limits);
                 (filters, Some(choice))
             }
         }
@@ -810,5 +926,66 @@ mod tests {
         let mut cut = Filter::peaking(50.0, -3.0, 2.0);
         constrain(&mut cut, &tiny);
         assert_eq!(cut.freq, tiny.cut_floor_hz());
+    }
+
+    #[test]
+    fn paired_cv_ignores_constant_per_position_baseline_variance() {
+        // 5 folds with large baseline spread (2.0..4.0 dB), but EVERY fold improves identically
+        // by 0.25 dB from k=0 to k=1 and another 0.25 dB from k=1 to k=2.
+        let errors: Vec<Vec<f64>> = [2.0, 2.5, 3.0, 3.5, 4.0]
+            .iter()
+            .map(|&base| vec![base + 0.5, base + 0.25, base])
+            .collect();
+        let mean: Vec<f64> = (0..3)
+            .map(|k| errors.iter().map(|e| e[k]).sum::<f64>() / errors.len() as f64)
+            .collect();
+        // Paired differences have zero variance across folds, so k=2 (best) must win.
+        assert_eq!(choose_cv_paired(&errors, &mean, 2), 2);
+    }
+
+    #[test]
+    fn guarded_merge_preserves_stacked_cuts_that_would_clip_gain_min() {
+        let target = Target {
+            reference_db: 80.0,
+            tilt_db_per_oct: 0.0,
+            low_hz: 30.0,
+            high_hz: 20_000.0,
+            roll_off: Vec::new(),
+        };
+        let mut filters = vec![
+            Filter::peaking(121.2, -12.0, 5.0),
+            Filter::peaking(121.4, -12.0, 5.1),
+        ];
+        let guarded = FitLimits {
+            guard_merge_gain: true,
+            ..CLASSIC_LIMITS
+        };
+        merge_duplicates(&mut filters, &target, guarded);
+        assert_eq!(filters.len(), 2, "stacked -12 dB cuts must not clip to one");
+    }
+
+    #[test]
+    fn tight_limits_cut_sharp_deep_mode_with_one_filter() {
+        let freqs: Vec<f64> = grid().into_iter().filter(|&f| f <= 20_000.0).collect();
+        let mode = crate::dsp::biquad::Biquad::peaking(f64::from(SAMPLE_RATE), 98.0, 18.0, 18.0);
+        let db: Vec<f64> = freqs
+            .iter()
+            .map(|&f| 80.0 + mode.magnitude_db(f64::from(SAMPLE_RATE), f))
+            .collect();
+        let m = Response { freqs, db };
+        let target = Target::for_response(
+            &m,
+            &DesignOptions {
+                tilt_db_per_oct: 0.0,
+                ..DesignOptions::default()
+            },
+        );
+        let tight = fit_with_limits(&m, &target, 1, TIGHT_LIMITS);
+        assert_eq!(tight.len(), 1);
+        assert!(
+            tight[0].gain < -15.0 && tight[0].q > 12.0,
+            "expected deep sharp cut, got {:?}",
+            tight[0]
+        );
     }
 }

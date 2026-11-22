@@ -11,7 +11,7 @@ use std::str::FromStr;
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
 
-use super::fit::{Design, design_with_positions};
+use super::fit::{Design, TIGHT_LIMITS, design_with_limits, design_with_positions};
 use super::target::DesignOptions;
 use crate::analysis::Responses;
 use crate::dsp::sweep::SweepAnalysis;
@@ -22,17 +22,21 @@ pub enum CorrectionMethod {
     /// Original parametric EQ fitter: 500 ms window, peaking bells, Q ≤ 10, cuts to −12 dB.
     #[default]
     Classic,
+    /// Improved peaking-bell PEQ: paired cross-validation, cuts to −24 dB, bass cut Q ≤ 20,
+    /// merge-gain guard, and up to 20 automatic bands.
+    TightPeq,
 }
 
 impl CorrectionMethod {
     /// All selectable correction methods, in cycle order.
-    pub const ALL: &'static [Self] = &[Self::Classic];
+    pub const ALL: &'static [Self] = &[Self::Classic, Self::TightPeq];
 
     /// Short display name shown in the UI and reports.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Classic => "Classic PEQ",
+            Self::TightPeq => "Tight PEQ",
         }
     }
 
@@ -41,6 +45,7 @@ impl CorrectionMethod {
     pub const fn slug(self) -> &'static str {
         match self {
             Self::Classic => "classic",
+            Self::TightPeq => "tight-peq",
         }
     }
 
@@ -49,6 +54,9 @@ impl CorrectionMethod {
     pub const fn summary(self) -> &'static str {
         match self {
             Self::Classic => "Original peaking-bell PEQ (Q ≤ 10, cuts to −12 dB, up to 16 bands).",
+            Self::TightPeq => {
+                "Peaking-bell PEQ with paired CV, cuts to −24 dB, bass Q ≤ 20, up to 20 bands."
+            }
         }
     }
 
@@ -109,6 +117,12 @@ pub fn design_with_context(ctx: &DesignContext<'_>) -> Design {
             [&ctx.responses[0].fit, &ctx.responses[1].fit],
             [&ctx.responses[0].positions, &ctx.responses[1].positions],
             ctx.options,
+        ),
+        CorrectionMethod::TightPeq => design_with_limits(
+            [&ctx.responses[0].fit, &ctx.responses[1].fit],
+            [&ctx.responses[0].positions, &ctx.responses[1].positions],
+            ctx.options,
+            TIGHT_LIMITS,
         ),
     }
 }
