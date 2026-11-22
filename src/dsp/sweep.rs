@@ -162,6 +162,9 @@ const LATE_NOISE_BELOW_HZ: f64 = 300.0;
 pub struct SweepAnalysis {
     /// Power spectrum `|H(f)|²` of the windowed IR, one value per FFT bin.
     pub power: Vec<f64>,
+    /// Power spectrum `|H(f)|²` using a longer 1.05 s post-peak window so slowly decaying bass
+    /// modes are captured at their true height and Q.
+    pub long_power: Vec<f64>,
     pub bin_hz: f64,
     /// Sample index in the recording where the sweep arrives.
     pub delay_samples: usize,
@@ -181,6 +184,8 @@ pub struct SweepAnalysis {
     /// The bass at high resolution, complex, for comparing speakers and fitting a model of
     /// the room (none for a recording too short).
     pub bass: Option<super::modes::BassSpectrum>,
+    /// Frequency-dependent windowed magnitude, phase and excess-group-delay diagnostics.
+    pub phase: super::phase::PhaseAnalysis,
 }
 
 /// Octave bands whose signal-to-noise ratio gates a measurement.
@@ -278,9 +283,17 @@ impl SweepAnalysis {
         }
 
         let delay = if peak < recording.len() { peak } else { 0 };
+        let long_window = IrWindow {
+            pre_ms: window.pre_ms,
+            flat_ms: 800.0,
+            total_ms: 1050.0,
+        };
+        let long_power = windowed_power(&ir, peak, long_window, rate);
+        let phase = super::phase::PhaseAnalysis::analyze(&ir, peak, rate);
         let (modes, bass) = super::modes::analyse(&ir, peak, rate);
         Ok(Self {
             power,
+            long_power,
             bin_hz,
             delay_samples: delay,
             capture_peak_dbfs,
@@ -291,6 +304,7 @@ impl SweepAnalysis {
             waterfall: super::decay::Waterfall::new(&ir, peak, rate),
             modes,
             bass,
+            phase,
         })
     }
 }

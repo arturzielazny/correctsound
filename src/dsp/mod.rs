@@ -7,6 +7,7 @@ pub mod level;
 pub mod modes;
 pub mod noise;
 pub mod periodic;
+pub mod phase;
 pub mod room;
 pub mod roommodel;
 pub mod spectrum;

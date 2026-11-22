@@ -18,7 +18,7 @@ pub fn grid() -> Vec<f64> {
 }
 
 /// A magnitude response in dB on [`grid`] frequencies.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Response {
     pub freqs: Vec<f64>,
     pub db: Vec<f64>,
