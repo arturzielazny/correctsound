@@ -2,8 +2,10 @@
 
 pub mod export;
 pub mod fit;
+pub mod ideal;
 pub mod method;
 pub mod target;
+pub mod two_regime;
 
 pub use method::{CorrectionMethod, DesignContext, design_with_context};
 

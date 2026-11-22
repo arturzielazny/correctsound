@@ -25,11 +25,14 @@ pub enum CorrectionMethod {
     /// Improved peaking-bell PEQ: paired cross-validation, cuts to −24 dB, bass cut Q ≤ 20,
     /// merge-gain guard, and up to 20 automatic bands.
     TightPeq,
+    /// Two-regime parametric EQ: 1.05 s bass + FDW direct sound, excess-phase cancellation
+    /// mask, shared L+R treble shelf/bells, joint LM fit, and optional bass all-pass alignment.
+    TwoRegimePeq,
 }
 
 impl CorrectionMethod {
     /// All selectable correction methods, in cycle order.
-    pub const ALL: &'static [Self] = &[Self::Classic, Self::TightPeq];
+    pub const ALL: &'static [Self] = &[Self::Classic, Self::TightPeq, Self::TwoRegimePeq];
 
     /// Short display name shown in the UI and reports.
     #[must_use]
@@ -37,6 +40,7 @@ impl CorrectionMethod {
         match self {
             Self::Classic => "Classic PEQ",
             Self::TightPeq => "Tight PEQ",
+            Self::TwoRegimePeq => "Two-Regime PEQ",
         }
     }
 
@@ -46,6 +50,7 @@ impl CorrectionMethod {
         match self {
             Self::Classic => "classic",
             Self::TightPeq => "tight-peq",
+            Self::TwoRegimePeq => "two-regime",
         }
     }
 
@@ -56,6 +61,9 @@ impl CorrectionMethod {
             Self::Classic => "Original peaking-bell PEQ (Q ≤ 10, cuts to −12 dB, up to 16 bands).",
             Self::TightPeq => {
                 "Peaking-bell PEQ with paired CV, cuts to −24 dB, bass Q ≤ 20, up to 20 bands."
+            }
+            Self::TwoRegimePeq => {
+                "1.05 s bass + FDW direct sound, shared treble shelf, min-phase dip mask & bass all-pass."
             }
         }
     }
@@ -124,6 +132,7 @@ pub fn design_with_context(ctx: &DesignContext<'_>) -> Design {
             ctx.options,
             TIGHT_LIMITS,
         ),
+        CorrectionMethod::TwoRegimePeq => super::two_regime::design(ctx),
     }
 }
 
