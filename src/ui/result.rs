@@ -127,15 +127,22 @@ fn side_panel(frame: &mut Frame<'_>, side: Rect, app: &App, design: &Design, gfx
             filters.len()
         };
         for f in &filters[..fits] {
-            let color = if f.gain < 0.0 {
+            let color = if f.kind == crate::eq::FilterKind::AllPass {
+                Color::Cyan
+            } else if f.gain < 0.0 {
                 Color::LightRed
             } else {
                 Color::LightGreen
             };
-            lines.push(Line::from(Span::styled(
-                format!("{:>7.1} Hz {:>+5.1} dB {:>5.2}", f.freq, f.gain, f.q),
-                Style::default().fg(color),
-            )));
+            let tag = f.kind.short_tag();
+            let row = if f.kind == crate::eq::FilterKind::AllPass {
+                format!("{:>7.1} Hz  phase {:>5.2} {tag}", f.freq, f.q)
+            } else if tag.is_empty() {
+                format!("{:>7.1} Hz {:>+5.1} dB {:>5.2}", f.freq, f.gain, f.q)
+            } else {
+                format!("{:>7.1} Hz {:>+5.1} dB {:>5.2} {tag}", f.freq, f.gain, f.q)
+            };
+            lines.push(Line::from(Span::styled(row, Style::default().fg(color))));
         }
         if fits < filters.len() {
             lines.push(Line::from(Span::styled(

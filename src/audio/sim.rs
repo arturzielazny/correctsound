@@ -283,7 +283,7 @@ impl Chain {
             (Some(set), Route::ThroughEq) => (
                 set.channels[channel.index()]
                     .iter()
-                    .map(|f| Biquad::peaking(RATE, f.freq, f.gain, f.q))
+                    .map(crate::eq::Filter::biquad)
                     .collect(),
                 db_to_amplitude(set.preamp_db + set.trim_db[channel.index()]),
             ),

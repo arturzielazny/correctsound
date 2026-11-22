@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
 use super::fit::Design;
-use super::{EqSet, Filter};
+use super::{EqSet, Filter, FilterKind};
 
 /// Equalizer APO text for one channel; `Preamp` includes the channel trim.
 #[must_use]
@@ -15,14 +15,29 @@ pub fn apo_text(eq: &EqSet, channel: usize) -> String {
     let preamp = eq.preamp_db + eq.trim_db[channel];
     let _ = writeln!(s, "Preamp: {preamp:.1} dB");
     for (i, f) in eq.channels[channel].iter().enumerate() {
-        let _ = writeln!(
-            s,
-            "Filter {}: ON PK Fc {:.1} Hz Gain {:.1} dB Q {:.2}",
-            i + 1,
-            f.freq,
-            f.gain,
-            f.q
-        );
+        match f.kind {
+            FilterKind::AllPass => {
+                let _ = writeln!(
+                    s,
+                    "Filter {}: ON {} Fc {:.1} Hz Q {:.2}",
+                    i + 1,
+                    f.kind.apo_code(),
+                    f.freq,
+                    f.q
+                );
+            }
+            _ => {
+                let _ = writeln!(
+                    s,
+                    "Filter {}: ON {} Fc {:.1} Hz Gain {:.1} dB Q {:.2}",
+                    i + 1,
+                    f.kind.apo_code(),
+                    f.freq,
+                    f.gain,
+                    f.q
+                );
+            }
+        }
     }
     s
 }
@@ -31,7 +46,7 @@ pub fn apo_text(eq: &EqSet, channel: usize) -> String {
 ///
 /// # Errors
 ///
-/// Fails on lines that are neither a preamp nor a PK filter.
+/// Fails on lines that are neither a preamp nor a supported filter (`PK`, `LSC`, `HSC`, `AP`).
 pub fn parse_apo(text: &str) -> Result<(f64, Vec<Filter>)> {
     let mut preamp = 0.0;
     let mut filters = Vec::new();
@@ -48,9 +63,28 @@ pub fn parse_apo(text: &str) -> Result<(f64, Vec<Filter>)> {
                 .and_then(|i| words.get(i + 1))
                 .and_then(|w| w.parse::<f64>().ok())
         };
-        match (value("Fc"), value("Gain"), value("Q")) {
-            (Some(freq), Some(gain), Some(q)) if words.contains(&"PK") => {
-                filters.push(Filter { freq, gain, q });
+        let kind = if words.contains(&"PK") {
+            Some(FilterKind::Peaking)
+        } else if words.contains(&"LSC") || words.contains(&"LS") {
+            Some(FilterKind::LowShelf)
+        } else if words.contains(&"HSC") || words.contains(&"HS") {
+            Some(FilterKind::HighShelf)
+        } else if words.contains(&"AP") {
+            Some(FilterKind::AllPass)
+        } else {
+            None
+        };
+        match (kind, value("Fc"), value("Gain"), value("Q")) {
+            (Some(FilterKind::AllPass), Some(freq), _, Some(q)) => {
+                filters.push(Filter::all_pass(freq, q));
+            }
+            (Some(kind), Some(freq), Some(gain), Some(q)) => {
+                filters.push(Filter {
+                    kind,
+                    freq,
+                    gain,
+                    q,
+                });
             }
             _ => bail!("unrecognised APO line: {line}"),
         }
@@ -76,9 +110,11 @@ fn bands_json(filters: &[Filter], num_bands: usize) -> Value {
     for i in 0..num_bands {
         let band = match filters.get(i) {
             Some(f) => json!({
-                "type": "Bell", "mode": "APO (DR)", "slope": "x1",
+                "type": f.kind.easyeffects_type(), "mode": "APO (DR)", "slope": "x1",
                 "solo": false, "mute": false,
-                "frequency": f.freq, "gain": f.gain, "q": f.q, "width": 4.0,
+                "frequency": f.freq,
+                "gain": if f.kind == FilterKind::AllPass { 0.0 } else { f.gain },
+                "q": f.q, "width": 4.0,
             }),
             None => json!({
                 "type": "Off", "mode": "APO (DR)", "slope": "x1",
@@ -170,14 +206,34 @@ pub fn report(design: &Design, header: &str) -> String {
             );
         }
         for (i, f) in ch.filters.iter().enumerate() {
-            let _ = writeln!(
-                s,
-                "  {:2}. {:>7.1} Hz  {:>+5.1} dB  Q {:.2}",
-                i + 1,
-                f.freq,
-                f.gain,
-                f.q
-            );
+            let tag = f.kind.short_tag();
+            if tag.is_empty() {
+                let _ = writeln!(
+                    s,
+                    "  {:2}. {:>7.1} Hz  {:>+5.1} dB  Q {:.2}",
+                    i + 1,
+                    f.freq,
+                    f.gain,
+                    f.q
+                );
+            } else if f.kind == FilterKind::AllPass {
+                let _ = writeln!(
+                    s,
+                    "  {:2}. {:>7.1} Hz   phase   Q {:.2}  [{tag}]",
+                    i + 1,
+                    f.freq,
+                    f.q
+                );
+            } else {
+                let _ = writeln!(
+                    s,
+                    "  {:2}. {:>7.1} Hz  {:>+5.1} dB  Q {:.2}  [{tag}]",
+                    i + 1,
+                    f.freq,
+                    f.gain,
+                    f.q
+                );
+            }
         }
         let _ = writeln!(s);
     }
@@ -194,22 +250,13 @@ mod tests {
             trim_db: [-1.5, 0.0],
             channels: [
                 vec![
-                    Filter {
-                        freq: 96.7,
-                        gain: -7.6,
-                        q: 14.5,
-                    },
-                    Filter {
-                        freq: 1000.0,
-                        gain: 2.0,
-                        q: 1.0,
-                    },
+                    Filter::peaking(96.7, -7.6, 14.5),
+                    Filter::high_shelf(6000.0, -4.0, 0.71),
                 ],
-                vec![Filter {
-                    freq: 45.2,
-                    gain: -8.4,
-                    q: 9.5,
-                }],
+                vec![
+                    Filter::low_shelf(120.0, 2.0, 0.71),
+                    Filter::all_pass(90.0, 1.2),
+                ],
             ],
         }
     }
@@ -240,7 +287,10 @@ mod tests {
         let eq = &p["output"]["equalizer#0"];
         assert_eq!(eq["num-bands"], 2);
         assert_eq!(eq["left"]["band0"]["type"], "Bell");
-        assert_eq!(eq["right"]["band1"]["type"], "Off");
+        assert_eq!(eq["left"]["band1"]["type"], "Hi-shelf");
+        assert_eq!(eq["right"]["band0"]["type"], "Lo-shelf");
+        assert_eq!(eq["right"]["band1"]["type"], "Allpass");
+        assert_eq!(eq["right"]["band1"]["gain"], 0.0);
         assert_eq!(eq["left"]["band0"]["mode"], "APO (DR)");
         assert_eq!(p["output"]["plugins_order"][0], "equalizer#0");
     }

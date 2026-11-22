@@ -485,11 +485,7 @@ fn seed_one(
             skipped[lo..=hi].iter_mut().for_each(|s| *s = true);
             continue;
         }
-        let mut filter = Filter {
-            freq: p.freqs[centre],
-            gain: -peak,
-            q,
-        };
+        let mut filter = Filter::peaking(p.freqs[centre], -peak, q);
         constrain(&mut filter, p.target);
         return Some(filter);
     }
@@ -801,11 +797,7 @@ mod tests {
             high_hz: 300.0,
             roll_off: vec![(25.0, 60.0), (160.0, 74.0)],
         };
-        let mut boost = Filter {
-            freq: 250.0,
-            gain: 4.0,
-            q: 1.5,
-        };
+        let mut boost = Filter::peaking(250.0, 4.0, 1.5);
         constrain(&mut boost, &target);
         assert_eq!(boost.gain, 0.0);
 
@@ -814,11 +806,7 @@ mod tests {
             high_hz: 10.0,
             ..target
         };
-        let mut cut = Filter {
-            freq: 50.0,
-            gain: -3.0,
-            q: 2.0,
-        };
+        let mut cut = Filter::peaking(50.0, -3.0, 2.0);
         constrain(&mut cut, &tiny);
         assert_eq!(cut.freq, tiny.cut_floor_hz());
     }

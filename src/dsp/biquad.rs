@@ -1,6 +1,8 @@
 //! RBJ "Audio EQ Cookbook" biquads, matching EasyEffects' `APO (DR)` band mode.
 
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
+
+use realfft::num_complex::Complex;
 
 /// Normalised biquad coefficients (a0 = 1).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -72,13 +74,19 @@ impl Biquad {
         Self::normalise(alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * cos, 1.0 - alpha)
     }
 
-    /// High-shelf filter with shelf slope S = 1.
+    /// High-shelf filter with shelf slope S = 1 (Q = 1/√2).
     #[must_use]
     pub fn high_shelf(rate: f64, freq: f64, gain_db: f64) -> Self {
+        Self::high_shelf_q(rate, freq, gain_db, FRAC_1_SQRT_2)
+    }
+
+    /// High-shelf filter parameterized by `q` (RBJ Audio EQ Cookbook, matching Equalizer APO `HSC`).
+    #[must_use]
+    pub fn high_shelf_q(rate: f64, freq: f64, gain_db: f64, q: f64) -> Self {
         let a = 10f64.powf(gain_db / 40.0);
         let w0 = TAU * freq / rate;
         let cos = w0.cos();
-        let alpha = w0.sin() / 2.0 * 2f64.sqrt();
+        let alpha = w0.sin() / (2.0 * q);
         let sq = 2.0 * a.sqrt() * alpha;
         Self::normalise(
             a * ((a + 1.0) + (a - 1.0) * cos + sq),
@@ -90,6 +98,46 @@ impl Biquad {
         )
     }
 
+    /// Low-shelf filter parameterized by `q` (RBJ Audio EQ Cookbook, matching Equalizer APO `LSC`).
+    #[must_use]
+    pub fn low_shelf(rate: f64, freq: f64, gain_db: f64, q: f64) -> Self {
+        let a = 10f64.powf(gain_db / 40.0);
+        let w0 = TAU * freq / rate;
+        let cos = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let sq = 2.0 * a.sqrt() * alpha;
+        Self::normalise(
+            a * ((a + 1.0) - (a - 1.0) * cos + sq),
+            2.0 * a * ((a - 1.0) - (a + 1.0) * cos),
+            a * ((a + 1.0) - (a - 1.0) * cos - sq),
+            (a + 1.0) + (a - 1.0) * cos + sq,
+            -2.0 * ((a - 1.0) + (a + 1.0) * cos),
+            (a + 1.0) + (a - 1.0) * cos - sq,
+        )
+    }
+
+    /// Second-order all-pass filter (0 dB magnitude everywhere; rotates phase by −180° at `freq`).
+    #[must_use]
+    pub fn all_pass(rate: f64, freq: f64, q: f64) -> Self {
+        let w0 = TAU * freq / rate;
+        let cos = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        Self::normalise(
+            1.0 - alpha,
+            -2.0 * cos,
+            1.0 + alpha,
+            1.0 + alpha,
+            -2.0 * cos,
+            1.0 - alpha,
+        )
+    }
+
+    /// Normalised coefficients `(b0, b1, b2, a1, a2)`.
+    #[must_use]
+    pub fn coeffs(&self) -> (f64, f64, f64, f64, f64) {
+        (self.b0, self.b1, self.b2, self.a1, self.a2)
+    }
+
     fn normalise(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Self {
         Self {
             b0: b0 / a0,
@@ -98,6 +146,29 @@ impl Biquad {
             a1: a1 / a0,
             a2: a2 / a0,
         }
+    }
+
+    /// Complex frequency response `H(e^{jω})` at `freq`.
+    #[must_use]
+    pub fn response(&self, rate: f64, freq: f64) -> Complex<f64> {
+        let w = 2.0 * PI * freq / rate;
+        let (c1, s1) = (w.cos(), w.sin());
+        let (c2, s2) = ((2.0 * w).cos(), (2.0 * w).sin());
+        let num = Complex::new(
+            self.b0 + self.b1 * c1 + self.b2 * c2,
+            -(self.b1 * s1 + self.b2 * s2),
+        );
+        let den = Complex::new(
+            1.0 + self.a1 * c1 + self.a2 * c2,
+            -(self.a1 * s1 + self.a2 * s2),
+        );
+        num / den
+    }
+
+    /// Phase response in radians at `freq`.
+    #[must_use]
+    pub fn phase_rad(&self, rate: f64, freq: f64) -> f64 {
+        self.response(rate, freq).arg()
     }
 
     /// Magnitude response in dB at `freq`.
@@ -201,5 +272,33 @@ mod tests {
         let rms = (x[n / 2..].iter().map(|v| v * v).sum::<f64>() / (n / 2) as f64).sqrt();
         let got = 20.0 * (rms * 2f64.sqrt()).log10();
         assert!((got + 9.0).abs() < 0.01, "got {got}");
+    }
+
+    #[test]
+    fn shelves_reach_full_gain_in_their_passbands_and_half_gain_at_corner() {
+        let ls = Biquad::low_shelf(RATE, 150.0, -6.0, FRAC_1_SQRT_2);
+        assert!((ls.magnitude_db(RATE, 5.0) + 6.0).abs() < 0.02);
+        assert!((ls.magnitude_db(RATE, 150.0) + 3.0).abs() < 0.05);
+        assert!(ls.magnitude_db(RATE, 5000.0).abs() < 0.02);
+
+        let hs = Biquad::high_shelf_q(RATE, 4000.0, -8.0, FRAC_1_SQRT_2);
+        assert!(hs.magnitude_db(RATE, 100.0).abs() < 0.02);
+        assert!((hs.magnitude_db(RATE, 4000.0) + 4.0).abs() < 0.1);
+        assert!((hs.magnitude_db(RATE, 18_000.0) + 8.0).abs() < 0.25);
+        assert_eq!(hs, Biquad::high_shelf(RATE, 4000.0, -8.0));
+    }
+
+    #[test]
+    fn all_pass_has_flat_magnitude_and_180_degree_shift_at_centre() {
+        let ap = Biquad::all_pass(RATE, 100.0, 1.0);
+        for f in [20.0, 50.0, 100.0, 250.0, 1000.0, 10_000.0] {
+            assert!(
+                ap.magnitude_db(RATE, f).abs() < 1e-9,
+                "{f} Hz magnitude was {}",
+                ap.magnitude_db(RATE, f)
+            );
+        }
+        let ph = ap.phase_rad(RATE, 100.0);
+        assert!((ph.abs() - PI).abs() < 1e-3, "phase at centre {ph}");
     }
 }
