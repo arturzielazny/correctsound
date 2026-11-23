@@ -232,11 +232,12 @@ impl SimBackend {
     #[must_use]
     pub fn render_offline(&self, mut source: Source, route: Route) -> Vec<f32> {
         let total = source.total_frames().unwrap_or(SAMPLE_RATE as usize);
-        let mut chain = Chain::new(&self.config, &self.state, source.channel, route, 99);
-        let mut mono = vec![0f32; total];
-        source.fill_mono(&mut mono);
-        chain.process(&mut mono);
-        mono
+        let mut chain = StereoChain::new(&self.config, route, 99);
+        let mut stereo = vec![0f32; total * 2];
+        source.fill(&mut stereo);
+        let mut out = vec![0f32; total];
+        chain.process(&self.config, &self.state, &stereo, &mut out);
+        out
     }
 }
 
@@ -346,8 +347,8 @@ impl FirConvolver {
     }
 }
 
-/// Per-stream processing state.
-struct Chain {
+/// Per-speaker EQ + room propagation state.
+struct SpeakerChain {
     eq: Vec<Biquad>,
     eq_state: Vec<BiquadState>,
     eq_fir: Option<FirConvolver>,
@@ -369,9 +370,19 @@ struct Chain {
     bass: Vec<f64>,
     pos: usize,
     delay: usize,
+    gain: f64,
+    scratch: Vec<f32>,
+}
+
+/// Stereo room + single shared microphone simulator.
+///
+/// Each speaker path is initialised lazily on its first non-zero sample so single-channel runs
+/// (such as live level/placement loops) never pay to construct or tick the unused speaker's room.
+struct StereoChain {
+    route: Route,
+    speakers: [Option<SpeakerChain>; 2],
     mic: Biquad,
     mic_state: BiquadState,
-    gain: f64,
     noise: f64,
     /// Rumble: input level, the two one-pole low-passes' coefficient and states.
     rumble: (f64, f64, f64, f64),
@@ -382,16 +393,9 @@ const HISTORY: usize = 1 << 16;
 /// Samples made at a time.
 const BLOCK: usize = 1024;
 
-impl Chain {
-    fn new(
-        config: &SimConfig,
-        state: &Mutex<SimState>,
-        channel: Channel,
-        route: Route,
-        seed: u64,
-    ) -> Self {
+impl SpeakerChain {
+    fn new(config: &SimConfig, st: &SimState, channel: Channel, route: Route) -> Self {
         let room = &config.rooms[channel.index()];
-        let st = state.lock().expect("sim state lock poisoned").clone();
         let (eq, eq_fir, eq_gain) = match (&st.eq, route) {
             (Some(set), Route::ThroughEq) => {
                 if let Some(stereo) = set.exported_fir_samples() {
@@ -446,17 +450,8 @@ impl Chain {
             bass: vec![0.0; HISTORY],
             pos: 0,
             delay: room.delay,
-            mic: Biquad::high_shelf(RATE, config.mic_shelf.0, config.mic_shelf.1),
-            mic_state: BiquadState::default(),
             gain: db_to_amplitude(room.gain_db) * st.sink_volume.powi(3),
-            noise: db_to_amplitude(config.noise_dbfs) / 2f64.sqrt(),
-            rumble: (
-                db_to_amplitude(config.rumble_dbfs),
-                1.0 - (-std::f64::consts::TAU * 60.0 / RATE).exp(),
-                0.0,
-                0.0,
-            ),
-            rng: Rng::new(seed),
+            scratch: Vec::new(),
         }
     }
 
@@ -485,12 +480,14 @@ impl Chain {
         }
     }
 
-    fn process(&mut self, buf: &mut [f32]) {
+    /// Processes this speaker's mono input in `self.scratch` and accumulates acoustic pressure
+    /// at the microphone into `mic_sum`.
+    fn accumulate(&mut self, mic_sum: &mut [f64]) {
         if let Some(fir) = &mut self.eq_fir {
-            fir.process_slice(buf);
+            fir.process_slice(&mut self.scratch);
         }
-        for v in buf.iter_mut() {
-            let mut x = f64::from(*v) * self.eq_gain;
+        for (&v, acc) in self.scratch.iter().zip(mic_sum.iter_mut()) {
+            let mut x = f64::from(v) * self.eq_gain;
             for (b, s) in self.eq.iter().zip(&mut self.eq_state) {
                 x = b.tick(s, x);
             }
@@ -515,11 +512,60 @@ impl Chain {
             self.wet[at(0)] = y;
             let delayed = self.wet[at(self.delay)];
             self.pos += 1;
-            let z = self.mic.tick(&mut self.mic_state, delayed) * self.gain;
+            *acc += delayed * self.gain;
+        }
+    }
+}
+
+impl StereoChain {
+    fn new(config: &SimConfig, route: Route, seed: u64) -> Self {
+        Self {
+            route,
+            speakers: [None, None],
+            mic: Biquad::high_shelf(RATE, config.mic_shelf.0, config.mic_shelf.1),
+            mic_state: BiquadState::default(),
+            noise: db_to_amplitude(config.noise_dbfs) / 2f64.sqrt(),
+            rumble: (
+                db_to_amplitude(config.rumble_dbfs),
+                1.0 - (-std::f64::consts::TAU * 60.0 / RATE).exp(),
+                0.0,
+                0.0,
+            ),
+            rng: Rng::new(seed),
+        }
+    }
+
+    fn process(
+        &mut self,
+        config: &SimConfig,
+        state: &Mutex<SimState>,
+        stereo: &[f32],
+        out: &mut [f32],
+    ) {
+        let frames = out.len();
+        let st = state.lock().expect("sim state lock poisoned").clone();
+        let mut mic_sum = vec![0.0f64; frames];
+        for (c, ch) in Channel::BOTH.into_iter().enumerate() {
+            let has_signal =
+                self.speakers[c].is_some() || stereo.chunks_exact(2).any(|f| f[c] != 0.0);
+            if !has_signal {
+                continue;
+            }
+            let spk = self.speakers[c]
+                .get_or_insert_with(|| SpeakerChain::new(config, &st, ch, self.route));
+            spk.gain = db_to_amplitude(config.rooms[c].gain_db) * st.sink_volume.powi(3);
+            let scene = config.scene.as_ref().map(|s| (s, c, st.mic_position));
+            spk.set_wall(st.wall_m, scene);
+            spk.scratch.clear();
+            spk.scratch.extend(stereo.chunks_exact(2).map(|f| f[c]));
+            spk.accumulate(&mut mic_sum);
+        }
+        for (dst, &pressure) in out.iter_mut().zip(&mic_sum) {
+            let z = self.mic.tick(&mut self.mic_state, pressure);
             let (level, a, y1, y2) = &mut self.rumble;
             *y1 += *a * (*level * self.rng.next_gaussian() - *y1);
             *y2 += *a * (*y1 - *y2);
-            *v = (z + *y2 + self.noise * self.rng.next_gaussian()) as f32;
+            *dst = (z + *y2 + self.noise * self.rng.next_gaussian()) as f32;
         }
     }
 }
@@ -537,27 +583,13 @@ impl AudioBackend for SimBackend {
             st.streams += 1;
             st.streams ^ 0x5eed
         };
-        // Set up with the stream's first block, not here: the room's paths take a while.
-        let mut chain: Option<Chain> = None;
+        let mut chain = StereoChain::new(&config, route, seed);
         let every = Duration::from_secs_f64(BLOCK as f64 / RATE / config.speed);
         let rx = crate::background::paced(every, Arc::clone(&stop), move || {
+            let mut stereo = vec![0f32; BLOCK * 2];
+            source.fill(&mut stereo);
             let mut buf = vec![0f32; BLOCK];
-            source.fill_mono(&mut buf);
-            // Volume and wall changes apply live, as in a real room.
-            let (vol, wall_m, position) = {
-                let st = state.lock().expect("sim state lock poisoned");
-                (st.sink_volume, st.wall_m, st.mic_position)
-            };
-            let room_gain = db_to_amplitude(config.rooms[source.channel.index()].gain_db);
-            let chain = chain
-                .get_or_insert_with(|| Chain::new(&config, &state, source.channel, route, seed));
-            chain.gain = room_gain * vol.powi(3);
-            let scene = config
-                .scene
-                .as_ref()
-                .map(|s| (s, source.channel.index(), position));
-            chain.set_wall(wall_m, scene);
-            chain.process(&mut buf);
+            chain.process(&config, &state, &stereo, &mut buf);
             if source.is_done() {
                 finished2.store(true, Ordering::Release);
             }

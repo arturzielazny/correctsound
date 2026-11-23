@@ -125,6 +125,226 @@ impl Sweep {
     }
 }
 
+/// Short high-frequency acoustic timing reference chirp played on the reference speaker (Left)
+/// before a sweep, so independent Left and Right captures share an exact acoustic `t = 0`.
+#[derive(Debug, Clone)]
+pub struct TimingRef {
+    rate: u32,
+    start_hz: f64,
+    end_hz: f64,
+    samples: Vec<f64>,
+    gap_samples: usize,
+}
+
+impl TimingRef {
+    /// Default gentle `4–16 kHz`, `80 ms`, `−18 dBFS` timing chirp with a `350 ms` pre-sweep gap.
+    #[must_use]
+    pub fn new(rate: u32) -> Self {
+        let rate_f = f64::from(rate);
+        let start_hz = 4_000.0;
+        let end_hz = 16_000.0_f64.min(rate_f * 0.42);
+        let len = (0.08 * rate_f).round() as usize;
+        let duration = len as f64 / rate_f;
+        let l = duration / (end_hz / start_hz).ln();
+        let amp = super::db_to_amplitude(-18.0);
+        let fade = (0.005 * rate_f).round() as usize;
+        let samples = (0..len)
+            .map(|i| {
+                let t = i as f64 / rate_f;
+                let mut v = amp * (TAU * start_hz * l * ((t / l).exp() - 1.0)).sin();
+                if i < fade {
+                    v *= 0.5 - 0.5 * (PI * i as f64 / fade as f64).cos();
+                }
+                let from_end = len - 1 - i;
+                if from_end < fade {
+                    v *= 0.5 - 0.5 * (PI * from_end as f64 / fade as f64).cos();
+                }
+                v
+            })
+            .collect();
+        Self {
+            rate,
+            start_hz,
+            end_hz,
+            samples,
+            gap_samples: (0.35 * rate_f).round() as usize,
+        }
+    }
+
+    /// Chirp playback samples.
+    #[must_use]
+    pub fn samples_f32(&self) -> Vec<f32> {
+        self.samples.iter().map(|&v| v as f32).collect()
+    }
+
+    /// Quiet gap between the end of the chirp and the start of the main sweep, samples.
+    #[must_use]
+    pub fn gap_samples(&self) -> usize {
+        self.gap_samples
+    }
+
+    /// Total offset from the start of the chirp to the start of the main sweep, samples.
+    #[must_use]
+    pub fn offset_samples(&self) -> usize {
+        self.samples.len() + self.gap_samples
+    }
+
+    /// Detects the pre-sweep timing chirp in `recording` and returns the main sweep's arrival
+    /// offset relative to the timing chirp, in fractional samples.
+    ///
+    /// Positive values mean the main sweep arrived **later** than the reference speaker's timing
+    /// chirp (`t_sweep − t_chirp − offset > 0`). Returns `None` when no clear timing chirp is
+    /// present (e.g. older recordings captured without one).
+    #[must_use]
+    pub fn detect(
+        &self,
+        recording: &[f32],
+        sweep_peak: usize,
+        sweep_subsample: f64,
+    ) -> Option<f64> {
+        let rate = f64::from(self.rate);
+        let offset = self.offset_samples();
+        let chirp_len = self.samples.len();
+        let search_half = (0.04 * rate).round() as usize; // ±40 ms (±13.7 m)
+        let expected = sweep_peak as isize - offset as isize;
+        let max_valid = (sweep_peak as isize - (0.10 * rate).round() as isize).max(0) as usize;
+        let search_lo = (expected - search_half as isize).max(0) as usize;
+        let search_hi = ((expected + search_half as isize).max(0) as usize).min(max_valid);
+        if search_hi <= search_lo || search_lo >= recording.len() {
+            return None;
+        }
+        // Include full chirp length plus a short tail after search_hi so every candidate start
+        // inside [search_lo..=search_hi] has its complete chirp in the slice.
+        let win_start = search_lo;
+        let win_end = (search_hi + chirp_len + 256).min(recording.len());
+        if win_end - win_start < chirp_len {
+            return None;
+        }
+        let slice = &recording[win_start..win_end];
+        let ir = self.deconvolve_slice(slice);
+
+        let local_hi = (search_hi - win_start).min(ir.len().saturating_sub(1));
+        if local_hi == 0 {
+            return None;
+        }
+        let mut best_idx = 0usize;
+        let mut best_abs = 0.0f64;
+        for (i, &v) in ir[..=local_hi].iter().enumerate() {
+            if v.abs() > best_abs {
+                best_abs = v.abs();
+                best_idx = i;
+            }
+        }
+        if best_abs < 1e-6 {
+            return None;
+        }
+
+        // Measure local IR noise floor excluding [-1 ms .. +20 ms] around the peak (direct sound
+        // + early reflections) so a real room reflection never masks a real chirp, while pure
+        // noise/silence in chirp-free recordings never reaches the 18 dB peak-to-RMS gate.
+        let excl_pre = (0.001 * rate).round() as usize;
+        let excl_post = (0.020 * rate).round() as usize;
+        let excl_lo = best_idx.saturating_sub(excl_pre);
+        let excl_hi = (best_idx + excl_post).min(local_hi);
+        let (mut noise_sum, mut noise_n) = (0.0f64, 0usize);
+        for (i, &v) in ir[..=local_hi].iter().enumerate() {
+            if i < excl_lo || i > excl_hi {
+                noise_sum += v * v;
+                noise_n += 1;
+            }
+        }
+        if noise_n < 64 {
+            return None;
+        }
+        let noise_pow = noise_sum / noise_n as f64;
+        let snr_db = amplitude_to_db(best_abs) - 10.0 * noise_pow.max(1e-30).log10();
+        if snr_db < 18.0 {
+            return None;
+        }
+
+        let chirp_sub = if best_idx > 0 && best_idx + 1 < ir.len() {
+            let (ym, y0, yp) = (ir[best_idx - 1], ir[best_idx], ir[best_idx + 1]);
+            let denom = ym - 2.0 * y0 + yp;
+            if denom.abs() > 1e-18 {
+                (0.5 * (ym - yp) / denom).clamp(-0.5, 0.5)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let t_chirp = (win_start + best_idx) as f64 + chirp_sub;
+        let t_sweep = sweep_peak as f64 + sweep_subsample;
+        Some((t_sweep - t_chirp) - offset as f64)
+    }
+
+    fn deconvolve_slice(&self, slice: &[f32]) -> Vec<f64> {
+        let n = next_pow2(slice.len() + self.samples.len());
+        let mut planner = RealFftPlanner::<f64>::new();
+        let fft = planner.plan_fft_forward(n);
+        let ifft = planner.plan_fft_inverse(n);
+
+        let mut x = vec![0.0; n];
+        x[..self.samples.len()].copy_from_slice(&self.samples);
+        let mut xs = fft.make_output_vec();
+        fft.process(&mut x, &mut xs)
+            .expect("buffer sizes match the plan");
+
+        let mut y = vec![0.0; n];
+        for (d, &s) in y.iter_mut().zip(slice) {
+            *d = f64::from(s);
+        }
+        let mut ys = fft.make_output_vec();
+        fft.process(&mut y, &mut ys)
+            .expect("buffer sizes match the plan");
+
+        let rate = f64::from(self.rate);
+        let bin_hz = rate / n as f64;
+        let max_pow = xs.iter().map(Complex::norm_sqr).fold(0.0, f64::max);
+        let lo = self.start_hz * 1.1;
+        let hi = self.end_hz.min(rate / 2.0) / 1.05;
+        let last = xs.len() - 1;
+        for (k, (yk, xk)) in ys.iter_mut().zip(&xs).enumerate() {
+            if k == 0 || k == last {
+                *yk = Complex::new(0.0, 0.0);
+                continue;
+            }
+            let f = k as f64 * bin_hz;
+            let out = (((lo / f).log2().max((f / hi).log2())) * 4.0).clamp(0.0, 1.0);
+            let eps = max_pow * (1e-5 + out * 1.0);
+            *yk = *yk * xk.conj() / (xk.norm_sqr() + eps);
+        }
+        let mut ir = ifft.make_output_vec();
+        ifft.process(&mut ys, &mut ir)
+            .expect("buffer sizes match the plan");
+        let scale = 1.0 / n as f64;
+        ir.iter_mut().for_each(|v| *v *= scale);
+        ir
+    }
+}
+
+/// Measured inter-speaker arrival delay `t_right − t_left` in samples (positive = Right arrives
+/// later than Left), when both captures contain the acoustic timing reference chirp.
+#[must_use]
+pub fn lr_delay_samples(left: &SweepAnalysis, right: &SweepAnalysis) -> Option<f64> {
+    Some(right.timing_rel_samples? - left.timing_rel_samples?)
+}
+
+/// Median inter-speaker arrival delay `t_right − t_left` across paired positions, in samples.
+#[must_use]
+pub fn median_lr_delay_samples(left: &[SweepAnalysis], right: &[SweepAnalysis]) -> Option<f64> {
+    let mut vals: Vec<f64> = left
+        .iter()
+        .zip(right)
+        .filter_map(|(l, r)| lr_delay_samples(l, r))
+        .collect();
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(f64::total_cmp);
+    Some(vals[vals.len() / 2])
+}
+
 /// Window applied around the impulse-response peak before taking its spectrum.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IrWindow {
@@ -186,6 +406,10 @@ pub struct SweepAnalysis {
     pub bass: Option<super::modes::BassSpectrum>,
     /// Frequency-dependent windowed magnitude, phase and excess-group-delay diagnostics.
     pub phase: super::phase::PhaseAnalysis,
+    /// Arrival time of this sweep relative to the pre-sweep Left-channel acoustic timing
+    /// reference chirp, in samples (positive = arrived later than the Left reference).
+    /// `None` for recordings captured without a timing chirp.
+    pub timing_rel_samples: Option<f64>,
 }
 
 /// Octave bands whose signal-to-noise ratio gates a measurement.
@@ -290,6 +514,8 @@ impl SweepAnalysis {
         };
         let long_power = windowed_power(&ir, peak, long_window, rate);
         let phase = super::phase::PhaseAnalysis::analyze(&ir, peak, rate);
+        let timing_rel_samples =
+            TimingRef::new(sweep.params.rate).detect(recording, peak, phase.peak_subsample);
         let (modes, bass) = super::modes::analyse(&ir, peak, rate);
         Ok(Self {
             power,
@@ -305,6 +531,7 @@ impl SweepAnalysis {
             modes,
             bass,
             phase,
+            timing_rel_samples,
         })
     }
 }
@@ -535,5 +762,72 @@ mod tests {
         );
         assert_eq!(p.len(), SPECTRUM_FFT_LEN / 2 + 1);
         assert!(p.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn timing_ref_recovers_exact_delay_and_does_not_leak_into_sweep_response() {
+        let sweep = Sweep::new(SweepParams::default());
+        let timing = TimingRef::new(sweep.params.rate);
+        let chirp = timing.samples_f32();
+        let main = sweep.samples_f32();
+        let pre = 24_000usize;
+        let offset = timing.offset_samples();
+
+        // Recording without timing chirp -> timing_rel_samples must be None.
+        let mut bare = vec![0f32; pre + offset];
+        bare.extend_from_slice(&main);
+        bare.extend(vec![0f32; 72_000]);
+        let mut rng = crate::dsp::Rng::new(11);
+        for v in &mut bare {
+            *v += (rng.next_gaussian() * 1e-5) as f32;
+        }
+        let a_bare = SweepAnalysis::analyze(&sweep, &bare, IrWindow::default()).expect("bare");
+        assert!(
+            a_bare.timing_rel_samples.is_none(),
+            "chirp-free recording should return None, got {:?}",
+            a_bare.timing_rel_samples
+        );
+
+        // Recording with timing chirp at known offsets: 0, +30, -18 samples.
+        for &delta in &[0isize, 30, -18] {
+            let mut rec = vec![0f32; pre + offset + main.len() + 72_000 + 64];
+            let chirp_pos = pre;
+            let sweep_pos = (pre as isize + offset as isize + delta) as usize;
+            for (i, &v) in chirp.iter().enumerate() {
+                rec[chirp_pos + i] += v;
+            }
+            for (i, &v) in main.iter().enumerate() {
+                rec[sweep_pos + i] += v;
+            }
+            let mut rng = crate::dsp::Rng::new(17);
+            for v in &mut rec {
+                *v += (rng.next_gaussian() * 1e-5) as f32;
+            }
+            let a = SweepAnalysis::analyze(&sweep, &rec, IrWindow::default()).expect("with chirp");
+            let got = a
+                .timing_rel_samples
+                .expect("timing chirp should be detected");
+            assert!(
+                (got - delta as f64).abs() < 0.15,
+                "delta={delta}: got {got:.3} samples"
+            );
+            // Zero leakage into sweep magnitude & SNR.
+            assert!(
+                a.octave_snr_db.iter().all(|(_, snr)| *snr > 40.0),
+                "timing chirp leaked into octave SNR: {:?}",
+                a.octave_snr_db
+            );
+            for (k, (&p_chirp, &p_bare)) in a.power.iter().zip(&a_bare.power).enumerate() {
+                let f = k as f64 * a.bin_hz;
+                if (20.0..=20_000.0).contains(&f) {
+                    let diff_db =
+                        (crate::dsp::power_to_db(p_chirp) - crate::dsp::power_to_db(p_bare)).abs();
+                    assert!(
+                        diff_db < 0.02,
+                        "delta={delta} @ {f:.1} Hz: chirp changed magnitude by {diff_db:.4} dB"
+                    );
+                }
+            }
+        }
     }
 }

@@ -623,6 +623,31 @@ pub fn insights(inp: &Inputs<'_>) -> Vec<Section> {
             }
         ));
     }
+    if let Some(dt_samples) =
+        crate::dsp::sweep::median_lr_delay_samples(inp.analyses[0], inp.analyses[1])
+    {
+        let rate = f64::from(crate::dsp::SAMPLE_RATE);
+        let dt_ms = dt_samples / rate * 1000.0;
+        let dist_cm = dt_samples.abs() / rate * SPEED_OF_SOUND * 100.0;
+        if dt_ms.abs() >= 0.15 {
+            let (later, earlier) = if dt_ms > 0.0 {
+                ("right", "left")
+            } else {
+                ("left", "right")
+            };
+            speakers.push(format!(
+                "Timing: {later} speaker arrives {:.2} ms later than {earlier} (~{dist_cm:.0} cm \
+                 farther from the mic).",
+                dt_ms.abs()
+            ));
+        } else {
+            speakers.push(format!(
+                "Timing: left and right speakers arrive within {:.2} ms (~{dist_cm:.0} cm) — \
+                 well centred.",
+                dt_ms.abs()
+            ));
+        }
+    }
     sections.push(Section {
         title: "Speakers in the room",
         lines: speakers,

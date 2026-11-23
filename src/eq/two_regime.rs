@@ -10,6 +10,8 @@
 //!    spatially coherent phase mismatch > 35°, optionally places one 2nd-order all-pass biquad
 //!    to improve L+R summed bass without adding look-ahead latency.
 
+use std::f64::consts::TAU;
+
 use realfft::num_complex::Complex;
 
 use super::fit::{ChannelDesign, Design};
@@ -20,7 +22,7 @@ use super::{EqSet, Filter, FilterKind, response_db};
 use crate::dsp::SAMPLE_RATE;
 use crate::dsp::phase::wrap_pi;
 use crate::dsp::spectrum::Response;
-use crate::dsp::sweep::SweepAnalysis;
+use crate::dsp::sweep::{SweepAnalysis, lr_delay_samples};
 
 /// Maximum filters per channel in automatic mode for two-regime PEQ.
 const DEFAULT_MAX_FILTERS: usize = 16;
@@ -723,7 +725,7 @@ fn fit_mono_bass_allpass(
             continue;
         }
         let (mean_diff, coh) =
-            circular_mean_lr_diff(&analyses[0][..pairs], &analyses[1][..pairs], i);
+            circular_mean_lr_diff(&analyses[0][..pairs], &analyses[1][..pairs], i, f, rate);
         if coh < 0.80 {
             continue;
         }
@@ -772,13 +774,19 @@ fn circular_mean_lr_diff(
     left: &[SweepAnalysis],
     right: &[SweepAnalysis],
     idx: usize,
+    freq: f64,
+    rate: f64,
 ) -> (f64, f64) {
     let pairs = left.len().min(right.len());
     let sum = left[..pairs]
         .iter()
         .zip(&right[..pairs])
         .map(|(l, r)| {
-            let d = wrap_pi(l.phase.signed_fdw_phase_rad(idx) - r.phase.signed_fdw_phase_rad(idx));
+            let dt = lr_delay_samples(l, r).unwrap_or(0.0);
+            let d = wrap_pi(
+                l.phase.signed_fdw_phase_rad(idx) - r.phase.signed_fdw_phase_rad(idx)
+                    + TAU * freq * dt / rate,
+            );
             Complex::from_polar(1.0, d)
         })
         .sum::<Complex<f64>>();

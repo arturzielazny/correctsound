@@ -5,18 +5,17 @@
 //! ≥ 1 dB digital headroom. [`evaluate_verified`] scores a live verification sweep through the
 //! EQ host, and [`summary_text`] formats a side-by-side table comparing every tested method.
 
+use std::f64::consts::TAU;
 use std::fmt::Write as _;
-
-use realfft::num_complex::Complex;
 
 use super::fit::Design;
 use super::method::{CorrectionMethod, DesignContext, design_with_context};
 use super::target::DesignOptions;
 use crate::analysis::Responses;
-use crate::dsp::db_to_power;
 use crate::dsp::phase::wrap_pi;
 use crate::dsp::spectrum::{Response, grid};
-use crate::dsp::sweep::SweepAnalysis;
+use crate::dsp::sweep::{SweepAnalysis, lr_delay_samples};
+use crate::dsp::{SAMPLE_RATE, db_to_power};
 
 /// Minimum digital headroom below 0 dBFS enforced across all loudness-matched presets.
 const MIN_HEADROOM_DB: f64 = 1.0;
@@ -366,8 +365,8 @@ pub fn summary_text(raw: &MethodScore, scores: &[MethodScore]) -> String {
          response as a common yardstick; Two-Regime and FIR intentionally target FDW direct sound\n\
          above 350 Hz); Bass L/R = 60–250 Hz RMS; Peak L/R = worst positive peak in 30–300 Hz;\n\
          Pred L/R = measured vs predicted shape RMS; Decay L/R = worst 30–200 Hz fade time (20 dB\n\
-         drop); L-R ph = median 60–120 Hz |L−R| FDW phase difference (each speaker referenced to\n\
-         its own direct-sound peak; assumes a centred seat)."
+         drop); L-R ph = median 60–120 Hz |L−R| FDW phase difference (including measured L/R\n\
+         timing offset when an acoustic timing chirp was present)."
     );
     s
 }
@@ -437,8 +436,8 @@ fn worst_decay_ms(a: &SweepAnalysis) -> f64 {
 }
 
 /// Median `60–120 Hz` `|L − R|` FDW phase difference (degrees), preserving impulse polarity via
-/// [`crate::dsp::phase::PhaseAnalysis::signed_fdw_phase_rad`]. Single-stream sweeps reference each
-/// speaker to its own direct-sound peak, so this assumes equal L/R arrival time (centred seat).
+/// [`crate::dsp::phase::PhaseAnalysis::signed_fdw_phase_rad`] and including the measured
+/// inter-speaker arrival offset from the pre-sweep acoustic timing chirp when present.
 fn lr_bass_phase_deg(left: &SweepAnalysis, right: &SweepAnalysis) -> f64 {
     let freqs = grid();
     if left.phase.fdw_phase_rad.len() != freqs.len()
@@ -446,15 +445,17 @@ fn lr_bass_phase_deg(left: &SweepAnalysis, right: &SweepAnalysis) -> f64 {
     {
         return 0.0;
     }
+    let dt = lr_delay_samples(left, right).unwrap_or(0.0);
+    let rate = f64::from(SAMPLE_RATE);
     let mut diffs: Vec<f64> = freqs
         .iter()
         .enumerate()
         .filter(|&(_, &f)| (60.0..=120.0).contains(&f))
-        .map(|(i, _)| {
+        .map(|(i, &f)| {
             let pl = left.phase.signed_fdw_phase_rad(i);
             let pr = right.phase.signed_fdw_phase_rad(i);
-            let z = Complex::from_polar(1.0, pl) * Complex::from_polar(1.0, -pr);
-            wrap_pi(z.arg()).abs().to_degrees()
+            let d = pl - pr + TAU * f * dt / rate;
+            wrap_pi(d).abs().to_degrees()
         })
         .collect();
     if diffs.is_empty() {

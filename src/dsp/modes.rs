@@ -42,9 +42,9 @@ const MIN_ABOVE_NOISE_DB: f64 = 15.0;
 /// The longest decay the four seconds analysed can tell, s. A peak narrower than that is a
 /// steady tone in the room (a hum below the speakers' range), not a mode dying away.
 const MAX_T60_S: f64 = 3.5;
-/// Decay range above the noise that allows at least a T20 fit, dB; below it the fit is a
-/// short T15 and the peak width is the safer of the two when they disagree.
-const FULL_FIT_RANGE_DB: f64 = 35.0;
+/// Decay range above the noise that allows a clean T30 fit immune to narrowband noise
+/// variance, dB; below it the peak width cross-checks the energy decay when they disagree.
+const FULL_FIT_RANGE_DB: f64 = 45.0;
 /// Cut-off of the energy-decay low-pass after demodulation, as a share of the mode's
 /// frequency, and at least [`MIN_CUTOFF_HZ`]: wide enough to pass the decay itself (a
 /// mode with a 1 s T60 is 0.7 Hz wide), narrow enough to shut out the next mode.
@@ -343,7 +343,7 @@ fn half_power_width(db: &[f64], k: usize, bin: f64) -> Option<f64> {
 /// when that is less than 28 dB.
 fn energy_decay(ir: &[f64], peak: usize, hz: f64, rate: f64) -> Option<(f64, f64)> {
     let lead = 0.2;
-    let x = stretch(ir, peak, -lead, SPAN_S, rate);
+    let x = stretch(ir, peak, -lead, SPAN_S + NOISE_S, rate);
     let w = std::f64::consts::TAU * hz / rate;
     let lp = Biquad::low_pass(
         rate,
@@ -366,7 +366,8 @@ fn energy_decay(ir: &[f64], peak: usize, hz: f64, rate: f64) -> Option<(f64, f64
     };
     let (re, im) = (part(0.0), part(-std::f64::consts::FRAC_PI_2));
     let energy: Vec<f64> = re.iter().zip(&im).map(|(a, b)| a * a + b * b).collect();
-    let noise_len = (NOISE_S * rate) as usize;
+    // Estimate the narrowband noise floor over 2 s ([3..5 s]) to halve random rumble variance.
+    let noise_len = (2.0 * NOISE_S * rate) as usize;
     let end = energy.len() - noise_len;
     let noise = energy[end..].iter().sum::<f64>() / noise_len as f64;
     // From the band's loudest moment just after the direct sound.

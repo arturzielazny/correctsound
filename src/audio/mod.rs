@@ -72,11 +72,41 @@ pub enum Program {
     },
 }
 
-/// A program bound to a channel, rendered block by block into interleaved stereo.
+/// Which output channel(s) a [`Source`] plays on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Output {
+    /// One speaker (`Left` or `Right`).
+    Mono(Channel),
+    /// Both speakers simultaneously at `−3 dB` (`1/√2`) per channel so summed acoustic power
+    /// matches a single speaker.
+    Both,
+}
+
+/// A short acoustic timing reference played on one speaker before a [`Program::Once`] signal.
+#[derive(Debug, Clone)]
+pub struct TimingPrefix {
+    /// Reference chirp samples.
+    pub signal: Arc<[f32]>,
+    /// Which speaker plays the timing reference (typically [`Channel::Left`]).
+    pub channel: Channel,
+    /// Silence samples between the end of `signal` and the start of the main program.
+    pub gap: usize,
+}
+
+impl TimingPrefix {
+    /// Total samples occupied before the main program begins (`signal.len() + gap`).
+    #[must_use]
+    pub fn offset(&self) -> usize {
+        self.signal.len() + self.gap
+    }
+}
+
+/// A program bound to an output channel (or both), rendered block by block into interleaved stereo.
 #[derive(Debug, Clone)]
 pub struct Source {
     program: Program,
-    channel: Channel,
+    output: Output,
+    timing: Option<TimingPrefix>,
     pos: usize,
 }
 
@@ -85,16 +115,43 @@ impl Source {
     pub fn new(program: Program, channel: Channel) -> Self {
         Self {
             program,
-            channel,
+            output: Output::Mono(channel),
+            timing: None,
             pos: 0,
         }
+    }
+
+    /// Creates a source that plays `program` simultaneously on both channels at `−3 dB` each.
+    #[must_use]
+    pub fn both(program: Program) -> Self {
+        Self {
+            program,
+            output: Output::Both,
+            timing: None,
+            pos: 0,
+        }
+    }
+
+    /// Attaches an acoustic timing reference chirp played after `pre` and before a
+    /// [`Program::Once`] signal.
+    #[must_use]
+    pub fn with_timing_ref(mut self, timing: TimingPrefix) -> Self {
+        self.timing = Some(timing);
+        self
+    }
+
+    /// Output routing of the main program.
+    #[must_use]
+    pub fn output(&self) -> Output {
+        self.output
     }
 
     /// Total frames for a `Once` program; `None` for endless programs.
     #[must_use]
     pub fn total_frames(&self) -> Option<usize> {
+        let prefix = self.timing.as_ref().map_or(0, TimingPrefix::offset);
         match &self.program {
-            Program::Once { signal, pre, post } => Some(pre + signal.len() + post),
+            Program::Once { signal, pre, post } => Some(pre + prefix + signal.len() + post),
             _ => None,
         }
     }
@@ -119,44 +176,72 @@ impl Source {
 
     /// Fills interleaved stereo `out`; frames past the end of a `Once` program are silent.
     pub fn fill(&mut self, out: &mut [f32]) {
-        let ch = self.channel.index();
         let (frames, _) = out.as_chunks_mut::<2>();
         for frame in frames {
-            frame[0] = 0.0;
-            frame[1] = 0.0;
-            frame[ch] = self.next_sample();
+            let [l, r] = self.next_frame();
+            frame[0] = l;
+            frame[1] = r;
         }
     }
 
-    /// Fills a mono buffer with the samples for the active channel.
+    /// Fills a mono buffer with the summed samples of the active channel(s).
     pub fn fill_mono(&mut self, out: &mut [f32]) {
         for v in out {
-            *v = self.next_sample();
+            let [l, r] = self.next_frame();
+            *v = match self.output {
+                Output::Mono(Channel::Left) => l,
+                Output::Mono(Channel::Right) => r,
+                Output::Both => l + r,
+            };
         }
     }
 
-    fn next_sample(&mut self) -> f32 {
+    fn next_frame(&mut self) -> [f32; 2] {
         let i = self.pos;
         self.pos += 1;
         match &self.program {
-            Program::Silence => 0.0,
+            Program::Silence => [0.0, 0.0],
             Program::Loop { signal, fade_in } => {
                 if signal.is_empty() {
-                    return 0.0;
+                    return [0.0, 0.0];
                 }
                 let v = signal[i % signal.len()];
-                if i < *fade_in {
+                let s = if i < *fade_in {
                     v * (i as f32 / *fade_in as f32).powi(2)
                 } else {
                     v
-                }
+                };
+                self.route_sample(s)
             }
             Program::Once { signal, pre, .. } => {
-                if i >= *pre && i - pre < signal.len() {
-                    signal[i - pre]
+                let mut frame = [0.0, 0.0];
+                let prefix = if let Some(t) = &self.timing {
+                    if i >= *pre && i - pre < t.signal.len() {
+                        frame[t.channel.index()] = t.signal[i - pre];
+                    }
+                    t.offset()
                 } else {
-                    0.0
+                    0
+                };
+                let main_start = pre + prefix;
+                if i >= main_start && i - main_start < signal.len() {
+                    let s = signal[i - main_start];
+                    let routed = self.route_sample(s);
+                    frame[0] += routed[0];
+                    frame[1] += routed[1];
                 }
+                frame
+            }
+        }
+    }
+
+    fn route_sample(&self, s: f32) -> [f32; 2] {
+        match self.output {
+            Output::Mono(Channel::Left) => [s, 0.0],
+            Output::Mono(Channel::Right) => [0.0, s],
+            Output::Both => {
+                let g = s * std::f32::consts::FRAC_1_SQRT_2;
+                [g, g]
             }
         }
     }

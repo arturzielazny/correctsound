@@ -10,15 +10,15 @@ use web_time::Instant;
 use super::keys::KeyCode;
 use super::{App, Step};
 use crate::analysis::{Responses, responses};
-use crate::audio::{AudioBackend, Channel, Program, Route, Source, Stream};
+use crate::audio::{AudioBackend, Channel, Program, Route, Source, Stream, TimingPrefix};
 use crate::cal::Calibration;
 use crate::dsp::SAMPLE_RATE;
 use crate::dsp::level::SplScale;
-use crate::dsp::sweep::{IrWindow, Sweep, SweepAnalysis, SweepIssue, SweepParams};
+use crate::dsp::sweep::{IrWindow, Sweep, SweepAnalysis, SweepIssue, SweepParams, TimingRef};
 use crate::platform::{Device, Routing, System};
 
-/// Silence recorded before the sweep, used as the noise-floor estimate.
-const PRE_ROLL: usize = SAMPLE_RATE as usize / 2;
+/// Silence recorded before the sweep (or before its pre-sweep timing chirp).
+const PRE_ROLL: usize = SAMPLE_RATE as usize / 4;
 /// Silence recorded after the sweep, for the room's decay.
 const POST_ROLL: usize = SAMPLE_RATE as usize * 3 / 2;
 /// Extra capture kept after playback ends, covering output latency.
@@ -77,6 +77,8 @@ pub enum Tick {
 pub struct MeasureState {
     sweep: Arc<Sweep>,
     signal: Arc<[f32]>,
+    timing_signal: Arc<[f32]>,
+    timing_gap: usize,
     run: Option<Run>,
     pub queue: Vec<Channel>,
     pub purpose: Purpose,
@@ -114,9 +116,14 @@ impl MeasureState {
     pub fn new() -> Self {
         let sweep = Sweep::new(SweepParams::default());
         let signal: Arc<[f32]> = sweep.samples_f32().into();
+        let timing = TimingRef::new(SAMPLE_RATE);
+        let timing_signal: Arc<[f32]> = timing.samples_f32().into();
+        let timing_gap = timing.gap_samples();
         Self {
             sweep: Arc::new(sweep),
             signal,
+            timing_signal,
+            timing_gap,
             run: None,
             queue: Vec::new(),
             purpose: Purpose::Measure,
@@ -200,8 +207,15 @@ impl MeasureState {
             pre: PRE_ROLL,
             post: POST_ROLL,
         };
-        let total = PRE_ROLL + self.signal.len() + POST_ROLL;
-        let stream = audio.start(Source::new(program, channel), self.purpose.route())?;
+        let source = Source::new(program, channel).with_timing_ref(TimingPrefix {
+            signal: Arc::clone(&self.timing_signal),
+            channel: Channel::Left,
+            gap: self.timing_gap,
+        });
+        let total = source
+            .total_frames()
+            .unwrap_or(PRE_ROLL + self.signal.len() + POST_ROLL);
+        let stream = audio.start(source, self.purpose.route())?;
         self.run = Some(Run {
             channel,
             stream,

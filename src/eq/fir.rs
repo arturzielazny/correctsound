@@ -21,6 +21,7 @@ use super::method::DesignContext;
 use super::{EqSet, FirKernel};
 use crate::dsp::phase::{min_phase_rad, wrap_pi};
 use crate::dsp::spectrum::{Response, interpolate_log};
+use crate::dsp::sweep::{lr_delay_samples, median_lr_delay_samples};
 use crate::dsp::{SAMPLE_RATE, db_to_amplitude};
 
 /// Output FIR kernel length for both minimum-phase and mixed-phase FIR (`16384 / 48000 ≈ 341.3 ms`,
@@ -30,6 +31,11 @@ pub const FIR_TAPS: usize = 1 << 14;
 const SYNTH_FFT_LEN: usize = 1 << 16;
 /// Causal main-peak offset for mixed-phase FIR (`2048 / 48000 ≈ 42.7 ms`).
 pub const MIXED_PRE_DELAY: usize = 2048;
+/// Minimum inter-speaker arrival offset (samples, ≈ 0.03 ms / 1 cm) worth time-aligning.
+const MIN_TIME_ALIGN_SAMPLES: f64 = 1.5;
+/// Maximum inter-speaker arrival offset (samples, 5.0 ms ≈ 1.7 m) corrected by FIR delay shift,
+/// leaving > 1900 samples (~40 ms) of pre-delay margin on both channels.
+const MAX_TIME_ALIGN_SAMPLES: f64 = 240.0;
 
 /// Designs a causal minimum-phase FIR correction from `ctx`.
 #[must_use]
@@ -78,8 +84,19 @@ pub fn design_mixed_phase(ctx: &DesignContext<'_>) -> Design {
         })
         .collect();
 
-    // 2. Post-magnitude-EQ L vs R FDW bass phase alignment (45–260 Hz), weighted by coherence².
-    let lr_corr_grid = estimate_lr_bass_phase_corr(ctx.analyses, &ideal.freqs, &phi_mins, bin_hz);
+    // 2. Inter-speaker time alignment from acoustic timing reference chirp (when present).
+    // Positive `dt` means Right arrived later than Left, so Left is delayed by `+dt/2` and Right
+    // advanced by `-dt/2` around `MIXED_PRE_DELAY`, matching direct-sound arrival without
+    // changing the average latency.
+    let align_samples = median_lr_delay_samples(ctx.analyses[0], ctx.analyses[1])
+        .filter(|dt| dt.abs() >= MIN_TIME_ALIGN_SAMPLES)
+        .map_or(0.0, |dt| {
+            dt.clamp(-MAX_TIME_ALIGN_SAMPLES, MAX_TIME_ALIGN_SAMPLES)
+        });
+
+    // 3. Post-magnitude-EQ L vs R FDW bass phase alignment (45–260 Hz), weighted by coherence².
+    let lr_corr_grid =
+        estimate_lr_bass_phase_corr(ctx.analyses, &ideal.freqs, &phi_mins, bin_hz, align_samples);
     let lr_corr_lin: Vec<f64> = lin_freqs
         .iter()
         .map(|&f| {
@@ -91,13 +108,15 @@ pub fn design_mixed_phase(ctx: &DesignContext<'_>) -> Design {
         })
         .collect();
 
-    let delay_s = MIXED_PRE_DELAY as f64 / f64::from(SAMPLE_RATE);
+    let rate = f64::from(SAMPLE_RATE);
     let kernels: [Vec<f32>; 2] = [0, 1].map(|c| {
         let sign_lr = if c == 0 { -0.5 } else { 0.5 };
+        let ch_delay_s =
+            (MIXED_PRE_DELAY as f64 + if c == 0 { 0.5 } else { -0.5 } * align_samples) / rate;
         let mut phi = Vec::with_capacity(bins);
         for k in 0..bins {
             let f = lin_freqs[k];
-            let delay_phi = -TAU * f * delay_s;
+            let delay_phi = -TAU * f * ch_delay_s;
             let p = if k == 0 || k + 1 == bins {
                 0.0
             } else {
@@ -309,16 +328,18 @@ fn estimate_crossover_phase(
 }
 
 /// Computes the coherence-weighted L−R residual phase correction (radians) in `45–260 Hz` after
-/// accounting for the minimum-phase EQ's own phase shift.
+/// accounting for the minimum-phase EQ's own phase shift and any applied inter-speaker time
+/// alignment `align_samples`.
 ///
 /// Compares paired per-position captures using [`crate::dsp::phase::PhaseAnalysis::signed_fdw_phase_rad`]
-/// so physical polarity inversions are preserved. Single-stream sweeps reference each channel to
-/// its own direct-sound peak (assuming a centred seat with equal arrival time).
+/// plus each pair's measured inter-speaker timing offset when an acoustic timing chirp was present
+/// (gracefully falling back to peak-aligned phase on legacy recordings without a chirp).
 fn estimate_lr_bass_phase_corr(
     analyses: [&[crate::dsp::sweep::SweepAnalysis]; 2],
     freqs: &[f64],
     phi_mins: &[Vec<f64>; 2],
     bin_hz: f64,
+    align_samples: f64,
 ) -> Vec<f64> {
     let n = freqs.len();
     let pairs = analyses[0].len().min(analyses[1].len());
@@ -334,6 +355,7 @@ fn estimate_lr_bass_phase_corr(
     }
 
     let bins = phi_mins[0].len();
+    let rate = f64::from(SAMPLE_RATE);
     let phi_min_at = |c: usize, f: f64| -> f64 {
         let k = (f / bin_hz).clamp(0.0, (bins - 2) as f64);
         let i = k.floor() as usize;
@@ -348,7 +370,11 @@ fn estimate_lr_bass_phase_corr(
             .iter()
             .zip(&analyses[1][..pairs])
             .map(|(l, r)| {
-                let d = wrap_pi(l.phase.signed_fdw_phase_rad(i) - r.phase.signed_fdw_phase_rad(i));
+                let dt_residual = lr_delay_samples(l, r).unwrap_or(0.0) - align_samples;
+                let d = wrap_pi(
+                    l.phase.signed_fdw_phase_rad(i) - r.phase.signed_fdw_phase_rad(i)
+                        + TAU * f * dt_residual / rate,
+                );
                 Complex::from_polar(1.0, d)
             })
             .sum::<Complex<f64>>()

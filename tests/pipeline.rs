@@ -463,3 +463,93 @@ fn all_correction_methods_work_with_multiple_mic_positions_in_living_room() {
         }
     }
 }
+
+#[test]
+fn acoustic_timing_ref_measures_and_aligns_off_center_speakers() {
+    use correctsound::audio::TimingPrefix;
+    use correctsound::dsp::sweep::{TimingRef, lr_delay_samples};
+    use correctsound::eq::{CorrectionMethod, DesignContext, design_with_context};
+
+    // Right speaker 30 samples (+0.625 ms ≈ 21 cm) farther from the mic than Left.
+    let mut config = SimConfig::default();
+    config.rooms[1].delay = config.rooms[0].delay + 30;
+    let state = Arc::new(Mutex::new(SimState::default()));
+    let backend = SimBackend::new(config.clone(), Arc::clone(&state));
+    let sweep = Sweep::new(SweepParams::default());
+    let timing = TimingRef::new(sweep.params().rate);
+    let timing_sig: Arc<[f32]> = timing.samples_f32().into();
+    let sig: Arc<[f32]> = sweep.samples_f32().into();
+
+    let run = |ch: Channel, route: Route| {
+        let src = Source::new(
+            Program::Once {
+                signal: Arc::clone(&sig),
+                pre: 24_000,
+                post: 72_000,
+            },
+            ch,
+        )
+        .with_timing_ref(TimingPrefix {
+            signal: Arc::clone(&timing_sig),
+            channel: Channel::Left,
+            gap: timing.gap_samples(),
+        });
+        let rec = backend.render_offline(src, route);
+        SweepAnalysis::analyze(&sweep, &rec, IrWindow::default()).expect("timed sweep")
+    };
+
+    let raw_l = run(Channel::Left, Route::Hardware);
+    let raw_r = run(Channel::Right, Route::Hardware);
+    let raw_dt = lr_delay_samples(&raw_l, &raw_r).expect("timing ref detected");
+    assert!(
+        (raw_dt - 30.0).abs() < 0.5,
+        "expected ~+30.0 samples L/R offset, got {raw_dt:.2}"
+    );
+
+    let cal = config.calibration();
+    let scale = SplScale::from_sens_factor(config.sens_factor);
+    let a = [vec![raw_l], vec![raw_r]];
+    let r = [
+        responses(&a[0], &cal, scale, sweep.params().peak_dbfs),
+        responses(&a[1], &cal, scale, sweep.params().peak_dbfs),
+    ];
+    let opts = DesignOptions {
+        method: CorrectionMethod::MixedPhaseFir,
+        ..DesignOptions::default()
+    };
+    let design = design_with_context(&DesignContext {
+        responses: [&r[0], &r[1]],
+        analyses: [&a[0], &a[1]],
+        options: &opts,
+    });
+
+    // Curiosities reports the timing offset in plain English.
+    let secs = correctsound::insights::insights(&correctsound::insights::Inputs {
+        responses: [&r[0], &r[1]],
+        analyses: [&a[0], &a[1]],
+        design: &design,
+        ambient_spl: None,
+        level_spl: None,
+        needed_spl: None,
+        bass_noise_spl: None,
+    });
+    let timing_line = secs
+        .iter()
+        .flat_map(|s| s.lines.iter())
+        .find(|l| l.starts_with("Timing:"))
+        .expect("expected a Timing curiosity line");
+    assert!(
+        timing_line.contains("right speaker arrives") && timing_line.contains("ms later"),
+        "unexpected timing line: {timing_line}"
+    );
+
+    // Apply MixedPhaseFir and re-measure with the timing chirp: arrival offset should drop to ~0.
+    state.lock().expect("lock").eq = Some(design.eq.clone());
+    let ver_l = run(Channel::Left, Route::ThroughEq);
+    let ver_r = run(Channel::Right, Route::ThroughEq);
+    let ver_dt = lr_delay_samples(&ver_l, &ver_r).expect("verified timing ref detected");
+    assert!(
+        ver_dt.abs() < 1.5,
+        "MixedPhaseFir should time-align off-center speakers to ~0 samples, got {ver_dt:.2}"
+    );
+}
