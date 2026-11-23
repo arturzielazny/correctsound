@@ -50,7 +50,11 @@ impl IdealTarget {
                 ctx.responses[c].fit.clone()
             }
         });
-        let targets: [Target; 2] = [0, 1].map(|c| Target::for_response(&measured[c], ctx.options));
+        // Build the target from the standard 500 ms room curve so every correction method
+        // (Classic, Tight, Two-Regime, Min-phase FIR, Mixed-phase FIR) aims at the exact same
+        // target curve from 20 Hz to 20 kHz, including the speaker's bass roll-off below low_hz.
+        let targets: [Target; 2] =
+            [0, 1].map(|c| Target::for_response(&ctx.responses[c].fit, ctx.options));
         let imbalance_db = targets[0].reference_db - targets[1].reference_db;
         let trim_db = if imbalance_db > 0.0 {
             [-imbalance_db, 0.0]

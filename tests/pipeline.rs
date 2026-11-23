@@ -309,6 +309,7 @@ fn all_correction_methods_improve_and_verify_through_simulator() {
         responses(&analyses[1], &cal, scale, sweep.params().peak_dbfs),
     ];
 
+    let mut expected_targets = None;
     for &method in CorrectionMethod::ALL {
         let options = DesignOptions {
             method,
@@ -319,6 +320,15 @@ fn all_correction_methods_improve_and_verify_through_simulator() {
             analyses: [&analyses[0], &analyses[1]],
             options: &options,
         });
+        let cur_targets = [d.channels[0].target.clone(), d.channels[1].target.clone()];
+        if let Some(ref want) = expected_targets {
+            assert_eq!(
+                &cur_targets, want,
+                "{method} must share the exact same target curve (including 20+ Hz roll-off) as Classic"
+            );
+        } else {
+            expected_targets = Some(cur_targets);
+        }
         assert!(
             d.channels[0].rms_after_db < d.channels[0].rms_before_db,
             "{method}: left RMS did not improve ({:.2} -> {:.2})",
@@ -397,6 +407,7 @@ fn all_correction_methods_work_with_multiple_mic_positions_in_living_room() {
     assert_eq!(resp[0].positions_two_regime.len(), 3);
 
     let freqs = correctsound::dsp::spectrum::grid();
+    let mut expected_targets = None;
     for &method in CorrectionMethod::ALL {
         let options = DesignOptions {
             method,
@@ -407,6 +418,15 @@ fn all_correction_methods_work_with_multiple_mic_positions_in_living_room() {
             analyses: [&analyses[0], &analyses[1]],
             options: &options,
         });
+        let cur_targets = [d.channels[0].target.clone(), d.channels[1].target.clone()];
+        if let Some(ref want) = expected_targets {
+            assert_eq!(
+                &cur_targets, want,
+                "{method} must share the exact same target curve (including 20+ Hz roll-off) as Classic"
+            );
+        } else {
+            expected_targets = Some(cur_targets);
+        }
         for c in 0..2 {
             assert!(
                 d.channels[c].rms_after_db < d.channels[c].rms_before_db,
