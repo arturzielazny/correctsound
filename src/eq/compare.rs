@@ -13,7 +13,7 @@ use super::method::{CorrectionMethod, DesignContext, design_with_context};
 use super::target::DesignOptions;
 use crate::analysis::Responses;
 use crate::dsp::phase::wrap_pi;
-use crate::dsp::spectrum::{Response, grid};
+use crate::dsp::spectrum::{Response, Smoothing, grid, smooth_power};
 use crate::dsp::sweep::{SweepAnalysis, lr_delay_samples};
 use crate::dsp::{SAMPLE_RATE, db_to_power};
 
@@ -131,14 +131,17 @@ pub fn raw_loudness_match_preamp_db(
 }
 
 /// Ranks benchmarked methods and returns `(best_overall_index, best_zero_latency_index)` into
-/// `scores`. Lower composite score wins: worst bass peak + bass RMS + L−R phase + bass decay.
+/// `scores`. Lower composite score wins: worst bass peak + bass RMS + L−R phase / mono L+R + decay.
 #[must_use]
 pub fn pick_winners(scores: &[MethodScore]) -> (Option<usize>, Option<usize>) {
     let rank = |s: &MethodScore| -> f64 {
         let peak = s.worst_peak_db[0].max(s.worst_peak_db[1]).max(0.0);
         let bass = 0.5 * (s.bass_rms_db[0] + s.bass_rms_db[1]);
         let decay = s.bass_decay_ms[0].max(s.bass_decay_ms[1]);
-        peak + 0.5 * bass + 0.03 * s.lr_bass_phase_deg + 0.004 * decay
+        let mono_penalty = s
+            .mono_lr_db
+            .map_or(0.0, |(med, _)| 0.6 * (3.0 - med).max(0.0));
+        peak + 0.5 * bass + 0.03 * s.lr_bass_phase_deg + 0.004 * decay + mono_penalty
     };
     let best_all = scores
         .iter()
@@ -173,6 +176,10 @@ pub struct MethodScore {
     pub bass_decay_ms: [f64; 2],
     /// Median `60–120 Hz` `|L − R|` FDW phase difference (degrees), direct-sound aligned.
     pub lr_bass_phase_deg: f64,
+    /// Real measured acoustic `L+R` mono summation gain (`60–150 Hz`) relative to incoherent
+    /// power sum `0.5·(|H_L|² + |H_R|²)`: `(median_db, worst_db)` where `+3.0 dB` is ideal
+    /// coherent summation, `0.0 dB` is 90° uncorrelated, and `< 0 dB` is cancellation.
+    pub mono_lr_db: Option<(f64, f64)>,
     /// Processing latency in milliseconds.
     pub latency_ms: f64,
     /// Concise filter/kernel summary (e.g. `"14/13 bands"` or `"16384 taps"`).
@@ -186,6 +193,7 @@ pub fn evaluate_raw(
     reference_design: &Design,
     measured: [&Responses; 2],
     raw_analyses: [&SweepAnalysis; 2],
+    raw_both: Option<&SweepAnalysis>,
 ) -> MethodScore {
     let raw_pos: [&Response; 2] =
         [0, 1].map(|c| measured[c].positions.first().unwrap_or(&measured[c].fit));
@@ -220,6 +228,8 @@ pub fn evaluate_raw(
         pred_match_db: None,
         bass_decay_ms,
         lr_bass_phase_deg: lr_bass_phase_deg(raw_analyses[0], raw_analyses[1]),
+        mono_lr_db: raw_both
+            .and_then(|b| mono_lr_summation_db(raw_analyses[0], raw_analyses[1], b)),
         latency_ms: 0.0,
         detail: "uncorrected".into(),
     }
@@ -237,6 +247,7 @@ pub fn evaluate_verified(
     measured: [&Responses; 2],
     verified_analyses: [&SweepAnalysis; 2],
     verified_resp: [&Responses; 2],
+    verified_both: Option<&SweepAnalysis>,
 ) -> MethodScore {
     let mut rms_target_db = [0.0; 2];
     let mut bass_rms_db = [0.0; 2];
@@ -306,6 +317,8 @@ pub fn evaluate_verified(
         pred_match_db: Some(pred_match_db),
         bass_decay_ms,
         lr_bass_phase_deg: lr_bass_phase_deg(verified_analyses[0], verified_analyses[1]),
+        mono_lr_db: verified_both
+            .and_then(|b| mono_lr_summation_db(verified_analyses[0], verified_analyses[1], b)),
         latency_ms: design.eq.latency_ms(),
         detail,
     }
@@ -332,19 +345,31 @@ pub fn summary_text(raw: &MethodScore, scores: &[MethodScore]) -> String {
     let _ = writeln!(s, "==============================================");
     let _ = writeln!(
         s,
-        "{:<16} | {:>11} | {:>11} | {:>11} | {:>9} | {:>11} | {:>7} | {:>7} | Filter",
-        "Method", "RMS L/R", "Bass L/R", "Peak L/R", "Pred L/R", "Decay L/R", "L-R ph", "Latency",
+        "{:<16} | {:>11} | {:>11} | {:>11} | {:>9} | {:>11} | {:>11} | {:>7} | {:>7} | Filter",
+        "Method",
+        "RMS L/R",
+        "Bass L/R",
+        "Peak L/R",
+        "Pred L/R",
+        "Decay L/R",
+        "Mono L+R",
+        "L-R ph",
+        "Latency",
     );
-    let _ = writeln!(s, "{}", "-".repeat(114));
+    let _ = writeln!(s, "{}", "-".repeat(128));
     for row in std::iter::once(raw).chain(scores.iter()) {
         let pred = match row.pred_match_db {
             Some([l, r]) => format!("{l:4.1}/{r:4.1}"),
             None => "   —     ".to_owned(),
         };
+        let mono = match row.mono_lr_db {
+            Some((med, min)) => format!("{med:+4.1}/{min:+5.1}"),
+            None => "     —     ".to_owned(),
+        };
         let decay = format_decay_pair(row.bass_decay_ms);
         let _ = writeln!(
             s,
-            "{:<16} | {:>4.1}/{:<4.1}dB | {:>4.1}/{:<4.1}dB | {:>+4.1}/{:<+4.1} | {:>9} | {:>11} | {:>5.0}°  | {:>5.1}ms | {}",
+            "{:<16} | {:>4.1}/{:<4.1}dB | {:>4.1}/{:<4.1}dB | {:>+4.1}/{:<+4.1} | {:>9} | {:>11} | {:>11} | {:>5.0}°  | {:>5.1}ms | {}",
             row.label,
             row.rms_target_db[0],
             row.rms_target_db[1],
@@ -354,6 +379,7 @@ pub fn summary_text(raw: &MethodScore, scores: &[MethodScore]) -> String {
             row.worst_peak_db[1],
             pred,
             decay,
+            mono,
             row.lr_bass_phase_deg,
             row.latency_ms,
             row.detail,
@@ -365,8 +391,10 @@ pub fn summary_text(raw: &MethodScore, scores: &[MethodScore]) -> String {
          response as a common yardstick; Two-Regime and FIR intentionally target FDW direct sound\n\
          above 350 Hz); Bass L/R = 60–250 Hz RMS; Peak L/R = worst positive peak in 30–300 Hz;\n\
          Pred L/R = measured vs predicted shape RMS; Decay L/R = worst 30–200 Hz fade time (20 dB\n\
-         drop); L-R ph = median 60–120 Hz |L−R| FDW phase difference (including measured L/R\n\
-         timing offset when an acoustic timing chirp was present)."
+         drop); Mono L+R = measured 60–150 Hz simultaneous L+R summation gain (median/min dB vs\n\
+         incoherent sum; +3.0 dB ideal coherent, 0 dB uncorrelated, < 0 dB cancellation); L-R ph =\n\
+         median 60–120 Hz |L−R| FDW phase difference (including measured L/R timing offset when an\n\
+         acoustic timing chirp was present)."
     );
     s
 }
@@ -463,6 +491,46 @@ fn lr_bass_phase_deg(left: &SweepAnalysis, right: &SweepAnalysis) -> f64 {
     }
     diffs.sort_by(f64::total_cmp);
     diffs[diffs.len() / 2]
+}
+
+/// Computes the real acoustic `60–150 Hz` mono `L+R` summation gain `(median_db, worst_db)` from
+/// a simultaneous `L+R` sweep played at `−3 dB` (`1/√2`) per channel, relative to the incoherent
+/// power sum `0.5 · (|H_L|² + |H_R|²)`.
+///
+/// Ideal coherent summation (`0°` between speakers) yields `+3.01 dB`; `90°` yields `0.0 dB`;
+/// negative values indicate real acoustic bass cancellation between left and right.
+#[must_use]
+pub fn mono_lr_summation_db(
+    left: &SweepAnalysis,
+    right: &SweepAnalysis,
+    both: &SweepAnalysis,
+) -> Option<(f64, f64)> {
+    let smooth = Smoothing::Fixed(1.0 / 12.0);
+    let rl = smooth_power(&left.power, left.bin_hz, smooth);
+    let rr = smooth_power(&right.power, right.bin_hz, smooth);
+    let rb = smooth_power(&both.power, both.bin_hz, smooth);
+    let mut gains = Vec::new();
+    for i in 0..rb.freqs.len() {
+        let f = rb.freqs[i];
+        if !(60.0..=150.0).contains(&f) {
+            continue;
+        }
+        let pl = db_to_power(rl.db[i]);
+        let pr = db_to_power(rr.db[i]);
+        let pb = db_to_power(rb.db[i]);
+        let incoh = 0.5 * (pl + pr);
+        if incoh > 1e-30 && pb.is_finite() {
+            let db = (10.0 * (pb / incoh).max(1e-30).log10()).clamp(-30.0, 6.0);
+            gains.push(db);
+        }
+    }
+    if gains.is_empty() {
+        return None;
+    }
+    gains.sort_by(f64::total_cmp);
+    let worst = gains[0];
+    let median = gains[gains.len() / 2];
+    Some((median, worst))
 }
 
 #[cfg(test)]
@@ -575,6 +643,7 @@ mod tests {
             pred_match_db: Some([0.8, 0.8]),
             bass_decay_ms: [0.0, 0.0],
             lr_bass_phase_deg: ph,
+            mono_lr_db: None,
             latency_ms: lat,
             detail: String::new(),
         };
@@ -584,5 +653,53 @@ mod tests {
             make("Mixed-phase FIR", 2.0, 3.0, 18.0, 42.7),
         ];
         assert_eq!(pick_winners(&scores), (Some(2), Some(1)));
+    }
+
+    #[test]
+    fn mono_lr_summation_measures_3db_coherent_gain_and_detects_cancellation() {
+        let mut config = SimConfig::default();
+        // Identical symmetric speakers with identical arrival time -> coherent +3.01 dB sum.
+        config.rooms[1] = config.rooms[0].clone();
+        let state = Arc::new(Mutex::new(SimState::default()));
+        let backend = SimBackend::new(config, Arc::clone(&state));
+        let sweep = Sweep::new(SweepParams::default());
+        let sig: Arc<[f32]> = sweep.samples_f32().into();
+        let make = |src| {
+            let rec = backend.render_offline(src, Route::Hardware);
+            SweepAnalysis::analyze(&sweep, &rec, IrWindow::default()).expect("sweep")
+        };
+        let prog = || crate::audio::Program::Once {
+            signal: Arc::clone(&sig),
+            pre: 12_000,
+            post: 72_000,
+        };
+        let al = make(crate::audio::Source::new(prog(), Channel::Left));
+        let ar = make(crate::audio::Source::new(prog(), Channel::Right));
+        let ab = make(crate::audio::Source::both(prog()));
+        let (med, worst) = mono_lr_summation_db(&al, &ar, &ab).expect("mono L+R");
+        assert!(
+            (med - 3.01).abs() < 0.25 && worst > 2.0,
+            "identical in-phase speakers should sum to ~+3.0 dB, got med={med:+.2}, min={worst:+.2}"
+        );
+
+        // Now add a 90 Hz 2nd-order all-pass on Right via EQ -> 180° cancellation around 90 Hz!
+        state.lock().expect("lock").eq = Some(crate::eq::EqSet {
+            preamp_db: 0.0,
+            trim_db: [0.0, 0.0],
+            channels: [Vec::new(), vec![crate::eq::Filter::all_pass(90.0, 1.0)]],
+            fir: None,
+        });
+        let make_eq = |src| {
+            let rec = backend.render_offline(src, Route::ThroughEq);
+            SweepAnalysis::analyze(&sweep, &rec, IrWindow::default()).expect("eq sweep")
+        };
+        let vl = make_eq(crate::audio::Source::new(prog(), Channel::Left));
+        let vr = make_eq(crate::audio::Source::new(prog(), Channel::Right));
+        let vb = make_eq(crate::audio::Source::both(prog()));
+        let (med_c, worst_c) = mono_lr_summation_db(&vl, &vr, &vb).expect("cancelled L+R");
+        assert!(
+            worst_c < -6.0 && med_c < med - 1.5,
+            "180° bass phase mismatch must show real cancellation, got med={med_c:+.2}, min={worst_c:+.2}"
+        );
     }
 }

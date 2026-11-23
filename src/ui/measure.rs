@@ -23,10 +23,10 @@ pub(super) fn measure(frame: &mut Frame<'_>, area: Rect, app: &App, gfx: &mut Gr
         Layout::vertical([Constraint::Length(6), Constraint::Min(8)]).areas(area);
     let mut lines = Vec::new();
     let counts = [m.positions[0].len(), m.positions[1].len()];
-    if let Some((channel, progress)) = m.progress() {
+    if let Some((target, progress)) = m.progress() {
         lines.push(Line::from(format!(
-            "Sweeping the {} speaker… keep the room quiet.",
-            channel.name().to_lowercase()
+            "Sweeping {}… keep the room quiet.",
+            target.phrase()
         )));
         lines.push(Line::from(progress_bar(
             progress,
@@ -34,7 +34,8 @@ pub(super) fn measure(frame: &mut Frame<'_>, area: Rect, app: &App, gfx: &mut Gr
         )));
     } else if counts == [0, 0] {
         lines.push(Line::from(
-            "Press Enter to measure: a 5.5 s sweep plays from the left speaker, then from the right.",
+            "Press Enter to measure: a 5.5 s sweep plays from the left speaker, the right, then \
+             both together (L+R).",
         ));
         lines.push(Line::from(
             "Do not move the mic or touch the volume while it runs.",

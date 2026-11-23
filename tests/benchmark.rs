@@ -152,6 +152,10 @@ fn save_screen_exports_presets_and_benchmarks_all_methods() {
         panic!("expected finished benchmark");
     };
     assert_eq!(entries.len(), CorrectionMethod::ALL.len());
+    assert!(
+        raw.mono_lr_db.is_some(),
+        "Position 1 simultaneous L+R sweep should score raw Mono L+R"
+    );
     for e in entries {
         assert!(
             e.score.rms_target_db[0] < raw.rms_target_db[0],
@@ -160,9 +164,18 @@ fn save_screen_exports_presets_and_benchmarks_all_methods() {
             e.score.rms_target_db[0],
             raw.rms_target_db[0]
         );
+        assert!(
+            e.score.mono_lr_db.is_some() && e.verify_both.is_some(),
+            "{}: expected simultaneous L+R verification score & capture",
+            e.score.label
+        );
     }
     let summary_path = summary_path.as_ref().expect("summary file saved");
     let text = std::fs::read_to_string(summary_path).expect("read summary");
+    assert!(
+        text.contains("Mono L+R"),
+        "missing Mono L+R column:\n{text}"
+    );
     for &m in CorrectionMethod::ALL {
         assert!(
             text.contains(m.label()),
@@ -173,9 +186,24 @@ fn save_screen_exports_presets_and_benchmarks_all_methods() {
     let screen = render(&app);
     assert!(screen.contains("Benchmark complete"), "{screen}");
     assert!(
+        screen.contains("Mono L+R"),
+        "expected Mono L+R column:\n{screen}"
+    );
+    assert!(
         screen.contains('█'),
         "expected visual score bars:\n{screen}"
     );
+
+    // Cycle Tab through Both -> Left -> Right -> L+R (summed mono) -> Both.
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Tab);
+    let mono_screen = render(&app);
+    assert!(
+        mono_screen.contains("L+R (summed mono)"),
+        "expected Tab to reach summed L+R view:\n{mono_screen}"
+    );
+    press(&mut app, KeyCode::Tab);
 
     // Interactive Compare navigation: move to Raw, toggle Decay view, toggle back, live audition,
     // stop audition cleanly, then pick 2 methods with Space and install both with `a`.
@@ -245,12 +273,24 @@ fn save_screen_exports_presets_and_benchmarks_all_methods() {
     press(&mut reviewed, KeyCode::Enter);
     assert_eq!(reviewed.step, Step::Save);
     let BenchmarkState::Done {
-        entries: reloaded, ..
+        raw: reloaded_raw,
+        entries: reloaded,
+        ..
     } = &reviewed.save.benchmark
     else {
         panic!("expected reloaded benchmark preserved on entering Save");
     };
     assert_eq!(reloaded.len(), CorrectionMethod::ALL.len());
+    assert!(
+        reloaded_raw.mono_lr_db.is_some(),
+        "review must reload both-1-capture.wav for raw Mono L+R"
+    );
+    assert!(
+        reloaded
+            .iter()
+            .all(|e| e.score.mono_lr_db.is_some() && e.verify_both.is_some()),
+        "review must reload verify-<slug>-both-capture.wav"
+    );
     let reviewed_screen = render(&reviewed);
     assert!(
         reviewed_screen.contains("Benchmark complete"),

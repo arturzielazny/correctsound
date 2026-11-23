@@ -220,6 +220,29 @@ impl App {
                 }
                 true
             }
+            KeyCode::Tab => {
+                let has_mono = self.measure.both.is_some()
+                    || match &self.save.benchmark {
+                        BenchmarkState::Done { entries, .. } => {
+                            entries.iter().any(|e| e.verify_both.is_some())
+                        }
+                        _ => false,
+                    };
+                if has_mono
+                    && let BenchmarkState::Done { mono_lr_view, .. } = &mut self.save.benchmark
+                {
+                    if *mono_lr_view {
+                        *mono_lr_view = false;
+                        self.shown = super::Shown::Both;
+                    } else if self.shown == super::Shown::Right {
+                        *mono_lr_view = true;
+                    } else {
+                        self.shown = self.shown.next();
+                    }
+                    return true;
+                }
+                false
+            }
             KeyCode::Char('l') => {
                 if self.can_apply() {
                     self.audition_highlighted();
@@ -625,8 +648,9 @@ impl App {
             state.lock().expect("sim state lock poisoned").mic_position = 0;
         }
         // Keep `self.measure.verify` visible on both charts until each channel's new sweep
-        // overwrites it; only clear `verify_analyses` so stale analyses can never be scored.
+        // overwrites it; only clear `verify_analyses` and `verify_both` so stale data cannot be scored.
         self.measure.verify_analyses = [None, None];
+        self.measure.verify_both = None;
         self.start_sweeps(Purpose::Verify);
         if !self.measure.running() {
             // `pre_sweep_checks` rejected the run (e.g. mic gain off unity).
@@ -652,19 +676,31 @@ impl App {
         };
 
         // Persist per-method verification CSVs into the session directory.
+        let verify_both = self.measure.verify_both.clone();
         if let Some(session) = &self.session {
             let slug = method.slug();
             let _ = session.save_response(&format!("verify-{slug}-left"), &vl.fit);
             let _ = session.save_response(&format!("verify-{slug}-right"), &vr.fit);
+            if let Some((_, rb)) = &verify_both {
+                let _ = session.save_response(&format!("verify-{slug}-both"), &rb.fit);
+            }
         }
 
-        let score = evaluate_verified(method, &design, [ml, mr], [al, ar], [vl, vr]);
+        let score = evaluate_verified(
+            method,
+            &design,
+            [ml, mr],
+            [al, ar],
+            [vl, vr],
+            verify_both.as_ref().map(|(a, _)| a),
+        );
         let entry = BenchmarkEntry {
             method,
             score,
             design,
             verify: [vl.clone(), vr.clone()],
             analyses: [al.clone(), ar.clone()],
+            verify_both,
         };
         let done = if let BenchmarkState::Running {
             queue,
@@ -710,7 +746,12 @@ impl App {
                 .map(|(_, d)| d)
                 .or(self.design.as_ref())
                 .expect("at least one design");
-            let raw = evaluate_raw(ref_design, [ml, mr], [al, ar]);
+            let raw = evaluate_raw(
+                ref_design,
+                [ml, mr],
+                [al, ar],
+                self.measure.both.as_ref().map(|(a, _)| a),
+            );
             let raw_preamp = raw_loudness_match_preamp_db(&queue, [ml, mr]);
             (raw, raw_preamp)
         } else {
@@ -762,6 +803,7 @@ impl App {
         let scale = self.spl_scale();
         let sweep_dbfs = self.measure.sweep_dbfs();
         let generation = self.measure.generation;
+        let raw_both = self.measure.both.as_ref().map(|(a, _)| a.clone());
         let dir = dir.to_path_buf();
         let summary_path = names
             .contains("benchmark-summary.txt")
@@ -791,28 +833,45 @@ impl App {
                     crate::analysis::responses(std::slice::from_ref(&al), &cal, scale, sweep_dbfs);
                 let vr =
                     crate::analysis::responses(std::slice::from_ref(&ar), &cal, scale, sweep_dbfs);
-                Some((method, [al, ar], [vl, vr]))
+                let vb = load_ch("both").map(|ab| {
+                    let rb = crate::analysis::responses(
+                        std::slice::from_ref(&ab),
+                        &cal,
+                        scale,
+                        sweep_dbfs,
+                    );
+                    (ab, rb)
+                });
+                Some((method, [al, ar], [vl, vr], vb))
             });
 
             let measured = inputs.responses();
             let raw_analyses = inputs.first_analyses()?;
             let ref_design = designs.first().map(|(_, d)| d)?;
-            let raw = evaluate_raw(ref_design, measured, raw_analyses);
+            let raw = evaluate_raw(ref_design, measured, raw_analyses, raw_both.as_ref());
             let raw_preamp_db = raw_loudness_match_preamp_db(&designs, measured);
 
             let mut entries = Vec::new();
             for item in decoded.into_iter().flatten() {
-                let (method, [al, ar], [vl, vr]) = item;
+                let (method, [al, ar], [vl, vr], verify_both) = item;
                 let Some((_, design)) = designs.iter().find(|(m, _)| *m == method) else {
                     continue;
                 };
-                let score = evaluate_verified(method, design, measured, [&al, &ar], [&vl, &vr]);
+                let score = evaluate_verified(
+                    method,
+                    design,
+                    measured,
+                    [&al, &ar],
+                    [&vl, &vr],
+                    verify_both.as_ref().map(|(a, _)| a),
+                );
                 entries.push(BenchmarkEntry {
                     method,
                     score,
                     design: design.clone(),
                     verify: [vl, vr],
                     analyses: [al, ar],
+                    verify_both,
                 });
             }
             if entries.is_empty() {
@@ -927,6 +986,7 @@ impl App {
                     *auditioning = None;
                 }
                 self.measure.verify = [None, None];
+                self.measure.verify_both = None;
                 self.save.error = None;
             }
             Err(e) => self.save.error = Some(format!("Could not roll back: {e:#}")),
@@ -1025,6 +1085,7 @@ fn build_done_benchmark(
         selected,
         auditioning: None,
         chart: CompareChart::Response,
+        mono_lr_view: false,
     }
 }
 

@@ -109,6 +109,21 @@ impl Session {
         )
     }
 
+    /// Saves the Position 1 simultaneous `L+R` capture as a 32-bit float WAV.
+    ///
+    /// # Errors
+    ///
+    /// Fails on I/O errors.
+    pub fn save_both_capture(&self, samples: &[f32]) -> Result<()> {
+        write_wav(&self.both_capture_path(), samples)
+    }
+
+    /// Path of the saved Position 1 simultaneous `L+R` capture.
+    #[must_use]
+    pub fn both_capture_path(&self) -> PathBuf {
+        self.dir.join("both-1-capture.wav")
+    }
+
     /// Saves the capture of a verification sweep (through EasyEffects), replacing any
     /// earlier one.
     ///

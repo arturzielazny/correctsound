@@ -99,6 +99,7 @@ fn compare(frame: &mut Frame<'_>, area: Rect, app: &App, gfx: &mut Graphics) {
         selected,
         auditioning,
         chart,
+        mono_lr_view,
         ..
     } = &app.save.benchmark
     else {
@@ -112,12 +113,19 @@ fn compare(frame: &mut Frame<'_>, area: Rect, app: &App, gfx: &mut Graphics) {
 
     let scores: Vec<MethodScore> = entries.iter().map(|e| e.score.clone()).collect();
     let (best_all, best_zero) = pick_winners(&scores);
+    let has_mono_lr =
+        raw.mono_lr_db.is_some() || entries.iter().any(|e| e.score.mono_lr_db.is_some());
 
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(entries.len() + 5);
+    let phase_col = if has_mono_lr {
+        format!("{:<12}", "Mono L+R")
+    } else {
+        format!("{:<10}", "L-R ph")
+    };
     lines.push(Line::from(Span::styled(
         format!(
-            "      {:<15}  {:<12}  {:<12}  {:>11}  {:<10}  {:>4}",
-            "Method", "Bass flat", "Boom peak", "Decay L/R", "L-R ph", "Lat"
+            "      {:<15}  {:<12}  {:<12}  {:>11}  {phase_col}  {:>4}",
+            "Method", "Bass flat", "Boom peak", "Decay L/R", "Lat"
         ),
         Style::default().fg(Color::Gray).bold(),
     )));
@@ -129,6 +137,7 @@ fn compare(frame: &mut Frame<'_>, area: Rect, app: &App, gfx: &mut Graphics) {
         None,
         *auditioning == Some(0),
         None,
+        has_mono_lr,
     ));
 
     // Rows 1..=N: measured correction methods.
@@ -146,6 +155,7 @@ fn compare(frame: &mut Frame<'_>, area: Rect, app: &App, gfx: &mut Graphics) {
             Some(selected.get(i).copied().unwrap_or(false)),
             *auditioning == Some(i + 1),
             badge,
+            has_mono_lr,
         ));
     }
 
@@ -159,13 +169,22 @@ fn compare(frame: &mut Frame<'_>, area: Rect, app: &App, gfx: &mut Graphics) {
         Some([l, r]) => format!(" · Pred {l:.1}/{r:.1} dB"),
         None => String::new(),
     };
+    let mono_note = match active_score.mono_lr_db {
+        Some((med, worst)) => {
+            format!(
+                " · Mono L+R {med:+.1} dB (min {worst:+.1}) · L-R ph {:.0}°",
+                active_score.lr_bass_phase_deg
+            )
+        }
+        None => String::new(),
+    };
     lines.push(Line::from(vec![
         Span::styled(
             format!("  {}: ", active_score.label),
             Style::default().fg(ACCENT).bold(),
         ),
         Span::raw(format!(
-            "RMS {:.1}/{:.1} dB · Bass {:.1}/{:.1} dB · Peak {:+.1}/{:+.1} dB{pred_note} · {}",
+            "RMS {:.1}/{:.1} dB · Bass {:.1}/{:.1} dB · Peak {:+.1}/{:+.1} dB{pred_note}{mono_note} · {}",
             active_score.rms_target_db[0],
             active_score.rms_target_db[1],
             active_score.bass_rms_db[0],
@@ -185,20 +204,39 @@ fn compare(frame: &mut Frame<'_>, area: Rect, app: &App, gfx: &mut Graphics) {
         *auditioning,
     ));
 
-    let title = format!(
-        "Benchmark complete — Compare & pick ({})",
+    let view_note = if *mono_lr_view {
+        match chart {
+            CompareChart::Response => "L+R summed mono; Tab channels, d decay",
+            CompareChart::Decay => "L+R bass decay; Tab channels, d curve",
+        }
+    } else {
         match chart {
             CompareChart::Response => "frequency curve; d for decay",
             CompareChart::Decay => "bass decay; d for curve",
         }
-    );
+    };
+    let title = format!("Benchmark complete — Compare & pick ({view_note})");
     frame.render_widget(Paragraph::new(lines).block(panel(&title)), board_area);
 
     // Bottom pane: synced live Frequency Response OR Measured Post-EQ Decay Waterfall.
-    let shown = app.shown.channels();
-    let columns = Layout::horizontal(vec![Constraint::Fill(1); shown.len()]).split(charts_area);
     let active_entry = (*cursor >= 1).then(|| entries.get(*cursor - 1)).flatten();
     let active_label = active_entry.map_or("Raw (no EQ)", |e| e.method.label());
+
+    if *mono_lr_view {
+        draw_compare_mono_lr(
+            frame,
+            charts_area,
+            app,
+            active_entry,
+            active_label,
+            *chart,
+            gfx,
+        );
+        return;
+    }
+
+    let shown = app.shown.channels();
+    let columns = Layout::horizontal(vec![Constraint::Fill(1); shown.len()]).split(charts_area);
 
     match chart {
         CompareChart::Response => {
@@ -271,6 +309,7 @@ fn leaderboard_row(
     checked: Option<bool>,
     is_live: bool,
     badge: Option<(&'static str, Color)>,
+    show_mono_lr: bool,
 ) -> Line<'static> {
     let mut spans = Vec::with_capacity(14);
     spans.push(Span::styled(
@@ -333,14 +372,31 @@ fn leaderboard_row(
         Style::default().fg(decay_col),
     ));
 
-    // L-R phase bar (60–120 Hz; lower degrees = fuller green bar).
-    let ph = score.lr_bass_phase_deg;
-    let (ph_fill, ph_col) = quality_scale(ph, &[25.0, 38.0, 55.0, 75.0]);
-    spans.push(bar_span(ph_fill, ph_col));
-    spans.push(Span::styled(
-        format!(" {ph:3.0}°  "),
-        Style::default().fg(ph_col),
-    ));
+    // Real acoustic Mono L+R summation bar (when measured), else L-R phase bar.
+    if show_mono_lr {
+        if let Some((med, _)) = score.mono_lr_db {
+            // Higher summation gain (toward ideal +3.0 dB) is better.
+            let (mono_fill, mono_col) = quality_scale(3.0 - med, &[0.8, 1.4, 2.2, 3.0]);
+            spans.push(bar_span(mono_fill, mono_col));
+            spans.push(Span::styled(
+                format!(" {med:+4.1}dB  "),
+                Style::default().fg(mono_col),
+            ));
+        } else {
+            spans.push(Span::styled(
+                format!("{:<12}  ", "—"),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+    } else {
+        let ph = score.lr_bass_phase_deg;
+        let (ph_fill, ph_col) = quality_scale(ph, &[25.0, 38.0, 55.0, 75.0]);
+        spans.push(bar_span(ph_fill, ph_col));
+        spans.push(Span::styled(
+            format!(" {ph:3.0}°  "),
+            Style::default().fg(ph_col),
+        ));
+    }
 
     // Latency badge.
     let lat_col = if score.latency_ms < 1.0 {
@@ -508,6 +564,102 @@ fn compare_response_curves(app: &App, c: usize, entry: Option<&BenchmarkEntry>) 
         Curve::new("predicted", Series::Predicted, &raw_disp.freqs, &predicted),
         Curve::new("measured", Series::Verified, &v.freqs, &shifted),
     ]
+}
+
+/// Draws the full-width real measured `L+R` summed-mono chart (Frequency Response or Bass Decay)
+/// on the Compare screen when cycled to via `Tab`.
+fn draw_compare_mono_lr(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &App,
+    active_entry: Option<&BenchmarkEntry>,
+    active_label: &str,
+    chart: CompareChart,
+    gfx: &mut Graphics,
+) {
+    match chart {
+        CompareChart::Response => {
+            let mut curves = Vec::new();
+            let raw_resp = app.measure.both.as_ref().map(|(_, r)| &r.display);
+            let ver_resp = active_entry
+                .and_then(|e| e.verify_both.as_ref())
+                .map(|(_, r)| &r.display);
+            let ref_mid = raw_resp
+                .or(ver_resp)
+                .map_or(75.0, |r| r.mean_between(300.0, 3_000.0));
+            if let Some(raw) = raw_resp {
+                curves.push(Curve::new("raw L+R", Series::Measured, &raw.freqs, &raw.db));
+            }
+            if let Some(d) = active_entry.map(|e| &e.design).or(app.design.as_ref())
+                && let Some(ref_r) = raw_resp.or(ver_resp)
+            {
+                let tl = d.display_target(0);
+                let tr = d.display_target(1);
+                let raw_t: Vec<f64> = ref_r
+                    .freqs
+                    .iter()
+                    .map(|&f| 0.5 * (tl.db_at(f) + tr.db_at(f)))
+                    .collect();
+                let t_resp = crate::dsp::spectrum::Response {
+                    freqs: ref_r.freqs.clone(),
+                    db: raw_t,
+                };
+                let shift = ref_mid - t_resp.mean_between(300.0, 3_000.0);
+                let shifted_t: Vec<f64> = t_resp.db.iter().map(|v| v + shift).collect();
+                curves.push(Curve::new(
+                    "target",
+                    Series::Target,
+                    &ref_r.freqs,
+                    &shifted_t,
+                ));
+            }
+            if let Some(ver) = ver_resp {
+                let shift = ref_mid - ver.mean_between(300.0, 3_000.0);
+                let shifted_v: Vec<f64> = ver.db.iter().map(|v| v + shift).collect();
+                curves.push(Curve::new(
+                    "measured L+R",
+                    Series::Verified,
+                    &ver.freqs,
+                    &shifted_v,
+                ));
+            }
+            let range = plot::y_range(&curves, plot::FULL);
+            plot::draw_with_range(
+                frame,
+                area,
+                &format!("L+R (summed mono) — {active_label}"),
+                &curves,
+                &[],
+                range,
+                gfx,
+            );
+        }
+        CompareChart::Decay => {
+            let wf = match active_entry {
+                Some(e) => e.verify_both.as_ref().map(|(a, _)| &a.waterfall),
+                None => app.measure.both.as_ref().map(|(a, _)| &a.waterfall),
+            };
+            if let Some(w) = wf {
+                let top = w.peak();
+                let slices: Vec<Vec<f64>> = (0..w.power.len())
+                    .map(|k| w.slice_db_from(k, top).db)
+                    .collect();
+                let marks: Vec<f64> = w.ringing(30.0).iter().take(4).map(|r| r.hz).collect();
+                plot::draw_decay(
+                    frame,
+                    area,
+                    &format!("L+R (summed mono) — {active_label}: bass decay"),
+                    plot::Decay {
+                        times_ms: &w.times_ms,
+                        freqs: &w.freqs,
+                        slices: &slices,
+                        marks: &marks,
+                    },
+                    gfx,
+                );
+            }
+        }
+    }
 }
 
 /// Installing, verifying and rolling back, as three steps: what is done says so, the next

@@ -21,7 +21,7 @@ use keys::{KeyCode, KeyEvent, KeyModifiers};
 use web_time::Instant;
 
 pub use level::{LevelPhase, LevelState};
-pub use measure::{MeasureState, Purpose};
+pub use measure::{MeasureState, Purpose, SweepTarget};
 pub use placement::PlacementState;
 
 use crate::audio::sim::{SimConfig, SimState};
@@ -172,6 +172,8 @@ pub struct BenchmarkEntry {
     pub verify: [crate::analysis::Responses; 2],
     /// Full verification sweep analyses (`[left, right]`), carrying post-EQ bass waterfalls.
     pub analyses: [crate::dsp::sweep::SweepAnalysis; 2],
+    /// Simultaneous `L+R` verification sweep and calibrated response, when captured.
+    pub verify_both: Option<(crate::dsp::sweep::SweepAnalysis, crate::analysis::Responses)>,
 }
 
 /// Progress of a multi-method live verification benchmark on the Save screen.
@@ -204,6 +206,8 @@ pub enum BenchmarkState {
         auditioning: Option<usize>,
         /// Active chart below the leaderboard (`d` toggles Response ↔ Decay).
         chart: CompareChart,
+        /// When true, the Compare chart shows the real measured summed `L+R` mono sweep (`Tab`).
+        mono_lr_view: bool,
     },
 }
 
@@ -636,6 +640,25 @@ impl App {
             ));
             self.measure.positions[c.index()] = runs;
         }
+        self.measure.both = crate::session::read_wav(&session.both_capture_path())
+            .ok()
+            .and_then(|rec| {
+                crate::dsp::sweep::SweepAnalysis::analyze(
+                    &sweep,
+                    &rec,
+                    crate::dsp::sweep::IrWindow::default(),
+                )
+                .ok()
+            })
+            .map(|a| {
+                let r = crate::analysis::responses(
+                    std::slice::from_ref(&a),
+                    &cal,
+                    scale,
+                    info.sweep_dbfs,
+                );
+                (a, r)
+            });
         self.measure.generation += 1;
         self.cal_path = cal_path;
         self.cal = Some(cal);

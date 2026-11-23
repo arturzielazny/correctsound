@@ -45,6 +45,54 @@ impl Purpose {
     }
 }
 
+/// Which speaker(s) a single sweep plays on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweepTarget {
+    Left,
+    Right,
+    /// Both speakers simultaneously at `−3 dB` each, to measure real acoustic mono-bass summation.
+    Both,
+}
+
+impl SweepTarget {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Left => "Left",
+            Self::Right => "Right",
+            Self::Both => "L+R",
+        }
+    }
+
+    /// Plain-language speaker description for progress lines.
+    #[must_use]
+    pub fn phrase(self) -> &'static str {
+        match self {
+            Self::Left => "the left speaker",
+            Self::Right => "the right speaker",
+            Self::Both => "both speakers (L+R)",
+        }
+    }
+
+    #[must_use]
+    pub fn channel(self) -> Option<Channel> {
+        match self {
+            Self::Left => Some(Channel::Left),
+            Self::Right => Some(Channel::Right),
+            Self::Both => None,
+        }
+    }
+}
+
+impl From<Channel> for SweepTarget {
+    fn from(ch: Channel) -> Self {
+        match ch {
+            Channel::Left => Self::Left,
+            Channel::Right => Self::Right,
+        }
+    }
+}
+
 /// Phase of a single sweep in flight.
 enum RunPhase {
     /// Waiting to confirm the playback stream is routed to the expected output.
@@ -57,7 +105,7 @@ enum RunPhase {
 
 /// A sweep in progress.
 struct Run {
-    channel: Channel,
+    target: SweepTarget,
     stream: Stream,
     recording: Vec<f32>,
     total: usize,
@@ -70,7 +118,7 @@ pub enum Tick {
     Idle,
     Running,
     Failed,
-    Captured(Channel, Vec<f32>),
+    Captured(SweepTarget, Vec<f32>),
 }
 
 /// Sweep runs and their results.
@@ -80,16 +128,20 @@ pub struct MeasureState {
     timing_signal: Arc<[f32]>,
     timing_gap: usize,
     run: Option<Run>,
-    pub queue: Vec<Channel>,
+    pub queue: Vec<SweepTarget>,
     pub purpose: Purpose,
     /// Analyses per channel, one per mic position.
     pub positions: [Vec<SweepAnalysis>; 2],
     /// Position-averaged responses.
     pub responses: [Option<Responses>; 2],
+    /// Simultaneous `L+R` sweep at Position 1 (for real acoustic mono-bass summation).
+    pub both: Option<(SweepAnalysis, Responses)>,
     /// Responses measured through EasyEffects.
     pub verify: [Option<Responses>; 2],
     /// Raw sweep analyses of the latest verification pass (decay & phase metrics).
     pub verify_analyses: [Option<SweepAnalysis>; 2],
+    /// Simultaneous `L+R` sweep of the latest benchmark verification pass.
+    pub verify_both: Option<(SweepAnalysis, Responses)>,
     /// A problem with the last attempt, in plain language.
     pub issue: Option<String>,
     /// Sink volume when the level was set.
@@ -129,18 +181,24 @@ impl MeasureState {
             purpose: Purpose::Measure,
             positions: [Vec::new(), Vec::new()],
             responses: [None, None],
+            both: None,
             verify: [None, None],
             verify_analyses: [None, None],
+            verify_both: None,
             issue: None,
             frozen_volume: None,
             generation: 0,
         }
     }
 
-    /// True when both channels have at least one measurement and the same number of positions.
+    /// True when both channels have at least one measurement, the same number of positions,
+    /// and no sweeps are still running or queued (e.g. Position 1's simultaneous `L+R` sweep).
     #[must_use]
     pub fn have_both(&self) -> bool {
-        !self.positions[0].is_empty() && self.positions[0].len() == self.positions[1].len()
+        !self.running()
+            && self.queue.is_empty()
+            && !self.positions[0].is_empty()
+            && self.positions[0].len() == self.positions[1].len()
     }
 
     /// When one channel has fewer positions than the other (e.g. after a single-channel sweep
@@ -159,8 +217,10 @@ impl MeasureState {
         self.cancel();
         self.positions.iter_mut().for_each(Vec::clear);
         self.responses = [None, None];
+        self.both = None;
         self.verify = [None, None];
         self.verify_analyses = [None, None];
+        self.verify_both = None;
         self.issue = None;
         self.generation += 1;
     }
@@ -176,12 +236,12 @@ impl MeasureState {
         self.run.is_some()
     }
 
-    /// The channel being swept and its progress (0..1).
+    /// The speaker target being swept and its progress (0..1).
     #[must_use]
-    pub fn progress(&self) -> Option<(Channel, f64)> {
+    pub fn progress(&self) -> Option<(SweepTarget, f64)> {
         let run = self.run.as_ref()?;
         Some((
-            run.channel,
+            run.target,
             (run.recording.len() as f64 / run.total as f64).min(1.0),
         ))
     }
@@ -192,7 +252,7 @@ impl MeasureState {
         self.queue.clear();
     }
 
-    /// Starts the next queued channel.
+    /// Starts the next queued target.
     ///
     /// # Errors
     ///
@@ -201,23 +261,26 @@ impl MeasureState {
         if self.queue.is_empty() {
             return Ok(());
         }
-        let channel = self.queue.remove(0);
+        let target = self.queue.remove(0);
         let program = Program::Once {
             signal: Arc::clone(&self.signal),
             pre: PRE_ROLL,
             post: POST_ROLL,
         };
-        let source = Source::new(program, channel).with_timing_ref(TimingPrefix {
-            signal: Arc::clone(&self.timing_signal),
-            channel: Channel::Left,
-            gap: self.timing_gap,
-        });
+        let source = match target.channel() {
+            Some(ch) => Source::new(program, ch).with_timing_ref(TimingPrefix {
+                signal: Arc::clone(&self.timing_signal),
+                channel: Channel::Left,
+                gap: self.timing_gap,
+            }),
+            None => Source::both(program),
+        };
         let total = source
             .total_frames()
             .unwrap_or(PRE_ROLL + self.signal.len() + POST_ROLL);
         let stream = audio.start(source, self.purpose.route())?;
         self.run = Some(Run {
-            channel,
+            target,
             stream,
             recording: Vec::with_capacity(total + SAMPLE_RATE as usize),
             total,
@@ -277,7 +340,7 @@ impl MeasureState {
             RunPhase::DrainingTail(since) => {
                 if since.elapsed() >= TAIL {
                     let run = self.run.take().expect("run checked above");
-                    return Tick::Captured(run.channel, run.recording);
+                    return Tick::Captured(run.target, run.recording);
                 }
             }
         }
@@ -322,6 +385,25 @@ impl MeasureState {
                     sweep_dbfs,
                 ));
                 self.verify_analyses[c] = Some(analysis);
+            }
+        }
+    }
+
+    /// Stores a simultaneous `L+R` sweep analysis and calibrated response.
+    pub fn accept_both(&mut self, analysis: SweepAnalysis, cal: &Calibration, scale: SplScale) {
+        let resp = responses(
+            std::slice::from_ref(&analysis),
+            cal,
+            scale,
+            self.sweep_dbfs(),
+        );
+        match self.purpose {
+            Purpose::Measure => {
+                self.both = Some((analysis, resp));
+                self.generation += 1;
+            }
+            Purpose::Verify => {
+                self.verify_both = Some((analysis, resp));
             }
         }
     }
@@ -386,9 +468,22 @@ impl App {
             return;
         }
         self.measure.issue = None;
-        self.measure.queue = match (purpose, self.measure.missing_channel()) {
-            (Purpose::Measure, Some(ch)) => vec![ch],
-            _ => vec![Channel::Left, Channel::Right],
+        self.measure.queue = match purpose {
+            Purpose::Measure => match self.measure.missing_channel() {
+                Some(ch) => vec![SweepTarget::from(ch)],
+                None if self.measure.positions[0].is_empty()
+                    && self.measure.positions[1].is_empty() =>
+                {
+                    // Position 1 also captures a simultaneous L+R sweep to measure real acoustic
+                    // mono-bass summation at the primary listening seat.
+                    vec![SweepTarget::Left, SweepTarget::Right, SweepTarget::Both]
+                }
+                None => vec![SweepTarget::Left, SweepTarget::Right],
+            },
+            Purpose::Verify if self.save.benchmark.is_running() => {
+                vec![SweepTarget::Left, SweepTarget::Right, SweepTarget::Both]
+            }
+            Purpose::Verify => vec![SweepTarget::Left, SweepTarget::Right],
         };
         self.measure.purpose = purpose;
         self.next_sweep();
@@ -441,31 +536,48 @@ impl App {
         match self.measure.tick(self.system.as_mut(), sink.as_ref()) {
             Tick::Idle | Tick::Running => {}
             Tick::Failed => self.abort_benchmark_if_running(),
-            Tick::Captured(channel, recording) => self.sweep_done(channel, &recording),
+            Tick::Captured(target, recording) => self.sweep_done(target, &recording),
         }
     }
 
-    pub(super) fn sweep_done(&mut self, channel: Channel, recording: &[f32]) {
+    pub(super) fn sweep_done(&mut self, target: SweepTarget, recording: &[f32]) {
         let purpose = self.measure.purpose;
-        let position = self.measure.positions[channel.index()].len();
         let bench_slug = self
             .save
             .benchmark
             .current()
             .map(|(_, _, m)| m.slug().to_owned());
-        let saved = self.session().and_then(|s| match purpose {
-            Purpose::Measure => s.save_capture(channel, position, recording),
-            Purpose::Verify => match &bench_slug {
-                Some(slug) => {
-                    let ch = channel.name().to_lowercase();
-                    crate::session::write_wav(
-                        &s.dir().join(format!("verify-{slug}-{ch}-capture.wav")),
-                        recording,
-                    )
+        let position = target
+            .channel()
+            .map(|ch| self.measure.positions[ch.index()].len());
+        let saved = self
+            .session()
+            .and_then(|s| match (purpose, target.channel()) {
+                (Purpose::Measure, Some(channel)) => {
+                    s.save_capture(channel, position.unwrap_or(0), recording)
                 }
-                None => s.save_verify_capture(channel, recording),
-            },
-        });
+                (Purpose::Measure, None) => s.save_both_capture(recording),
+                (Purpose::Verify, Some(channel)) => match &bench_slug {
+                    Some(slug) => {
+                        let ch = channel.name().to_lowercase();
+                        crate::session::write_wav(
+                            &s.dir().join(format!("verify-{slug}-{ch}-capture.wav")),
+                            recording,
+                        )
+                    }
+                    None => s.save_verify_capture(channel, recording),
+                },
+                (Purpose::Verify, None) => match &bench_slug {
+                    Some(slug) => crate::session::write_wav(
+                        &s.dir().join(format!("verify-{slug}-both-capture.wav")),
+                        recording,
+                    ),
+                    None => crate::session::write_wav(
+                        &s.dir().join("verify-both-capture.wav"),
+                        recording,
+                    ),
+                },
+            });
         if let Err(e) = saved {
             self.set_error(&e);
         }
@@ -475,7 +587,10 @@ impl App {
                     Calibration::from_points(0.0, &[(20.0, 0.0), (20_000.0, 0.0)])
                 });
                 let scale = self.spl_scale();
-                self.measure.accept(channel, analysis, &cal, scale);
+                match target.channel() {
+                    Some(channel) => self.measure.accept(channel, analysis, &cal, scale),
+                    None => self.measure.accept_both(analysis, &cal, scale),
+                }
                 if purpose == Purpose::Measure {
                     self.save_session_info();
                 }
@@ -492,7 +607,7 @@ impl App {
                 }
             }
             Err(issue) => {
-                self.measure.issue = Some(format!("{} channel: {issue}", channel.name()));
+                self.measure.issue = Some(format!("{} channel: {issue}", target.name()));
                 self.measure.queue.clear();
                 self.abort_benchmark_if_running();
             }
