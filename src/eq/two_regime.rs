@@ -41,6 +41,12 @@ pub fn design(ctx: &DesignContext<'_>) -> Design {
     let ideal = IdealTarget::build(ctx);
     let freqs = &ideal.freqs;
     let max_total = ctx.options.max_filters.unwrap_or(DEFAULT_MAX_FILTERS);
+    // Reserve one slot when budget ≥ 8 so magnitude bands cannot starve the mono-bass all-pass.
+    let mag_budget = if max_total >= 8 {
+        max_total - 1
+    } else {
+        max_total
+    };
 
     // Subsample grid cleanly for fast LM refinement: every 2nd point below 350 Hz (1/48 oct),
     // every 4th point above 350 Hz (1/24 oct) -> ~340 points total.
@@ -109,7 +115,7 @@ pub fn design(ctx: &DesignContext<'_>) -> Design {
             &pos_errs,
             &ideal.targets[c],
             &shared_treble,
-            max_total,
+            mag_budget,
         )
     });
     let [mut flt_l, mut flt_r]: [Vec<Filter>; 2] = per_channel
@@ -892,5 +898,39 @@ mod tests {
                 .all(|f| !(f.gain > 0.0 && f.freq < target.low_hz * 1.5 - 1e-6)),
             "must not place positive boost below 1.5 * low_hz, got {flt:?}"
         );
+    }
+
+    #[test]
+    fn reserved_slot_allows_mono_bass_allpass_when_magnitude_bands_fill_budget() {
+        let rate = f64::from(SAMPLE_RATE);
+        let sweep = crate::dsp::sweep::Sweep::new(crate::dsp::sweep::SweepParams::default());
+        let mut rec_l: Vec<f64> = vec![0.0; 12_000];
+        rec_l.extend(sweep.samples_f32().iter().map(|&s| f64::from(s)));
+        rec_l.resize(rec_l.len() + 24_000, 0.0);
+        let mut rec_r = rec_l.clone();
+        // Inject a 90 Hz all-pass phase mismatch on Right so L-R phase differs across 60-150 Hz.
+        Biquad::all_pass(rate, 90.0, 1.0).process(&mut rec_r);
+
+        let rec_l_f32: Vec<f32> = rec_l.into_iter().map(|v| v as f32).collect();
+        let rec_r_f32: Vec<f32> = rec_r.into_iter().map(|v| v as f32).collect();
+        let a_l =
+            SweepAnalysis::analyze(&sweep, &rec_l_f32, crate::dsp::sweep::IrWindow::default())
+                .expect("left");
+        let a_r =
+            SweepAnalysis::analyze(&sweep, &rec_r_f32, crate::dsp::sweep::IrWindow::default())
+                .expect("right");
+
+        let max_total = 16usize;
+        let mag_budget = max_total - 1;
+        let dummy: Vec<Filter> = (0..mag_budget)
+            .map(|i| Filter::peaking(200.0 + i as f64 * 20.0, -0.5, 4.0))
+            .collect();
+        let chosen = fit_mono_bass_allpass([&[a_l], &[a_r]], [&dummy, &dummy], max_total);
+        assert!(
+            chosen.is_some(),
+            "expected mono-bass all-pass to fit in the reserved slot"
+        );
+        let (_, ap) = chosen.expect("all-pass");
+        assert_eq!(ap.kind, FilterKind::AllPass);
     }
 }
