@@ -71,30 +71,58 @@ pub const CUT_FLOOR_HZ: f64 = 25.0;
 
 /// The target and correction range for one channel.
 ///
-/// Between [`CUT_FLOOR_HZ`] and `low_hz` (the speaker's bass limit) the target is the
-/// speaker's own roll-off, and only peaks above it are corrected, with cuts: cutting a
-/// room resonance there reduces boom without asking the speaker for more excursion.
+/// Below `low_hz` (the speaker's −6 dB bass limit) the target rolls off smoothly along a
+/// fitted Butterworth high-pass curve matching the speaker's natural enclosure slope (12–24
+/// dB/oct), and only peaks above it are cut: reducing sub-bass boom without asking the
+/// woofer for extra excursion or creating a step at `low_hz`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Target {
     pub reference_db: f64,
     pub tilt_db_per_oct: f64,
     pub low_hz: f64,
     pub high_hz: f64,
-    /// The speaker's roll-off below `low_hz` as (Hz, dB SPL), ascending: the
-    /// octave-averaged measured response. Empty when there is no cut-only region.
+    /// Smooth −3 dB corner frequency (Hz) of the speaker's natural bass roll-off (`0` when
+    /// full-range down to `CUT_FLOOR_HZ`).
+    #[serde(default)]
+    pub rolloff_fc_hz: f64,
+    /// Butterworth filter order of the bass roll-off (`2.0` = 12 dB/oct sealed .. `4.0` = 24
+    /// dB/oct ported).
+    #[serde(default)]
+    pub rolloff_order: f64,
+    /// Sampled smooth roll-off curve below `low_hz` as `(Hz, dB SPL)`, ascending (kept for
+    /// `cut_only` detection and serialisation compatibility).
     #[serde(default)]
     pub roll_off: Vec<(f64, f64)>,
 }
 
 impl Target {
-    /// Target level in dB at `freq`: the speaker's roll-off below its bass limit.
+    /// Passband target level in dB at `freq` (before the speaker's natural bass roll-off).
+    #[must_use]
+    pub fn passband_db_at(&self, freq: f64) -> f64 {
+        self.reference_db + self.tilt_db_per_oct * (freq / 1000.0).log2()
+    }
+
+    /// Natural speaker high-pass attenuation (dB, ≥ 0) at `freq`, smooth (`C∞`) across `low_hz`.
+    fn rolloff_drop_db(&self, freq: f64) -> f64 {
+        if self.rolloff_fc_hz <= 0.0 || self.rolloff_order <= 0.0 {
+            return 0.0;
+        }
+        let f = freq.max(CUT_FLOOR_HZ / 1.1);
+        let ratio = (self.rolloff_fc_hz / f).powf(2.0 * self.rolloff_order);
+        10.0 * (1.0 + ratio).log10()
+    }
+
+    /// Target level in dB at `freq`: smoothly rolls off below the speaker's natural bass knee.
     #[must_use]
     pub fn db_at(&self, freq: f64) -> f64 {
-        // Below the bass limit: the roll-off (held below the cut floor).
+        if self.rolloff_fc_hz > 0.0 && self.rolloff_order > 0.0 {
+            return self.passband_db_at(freq) - self.rolloff_drop_db(freq);
+        }
+        // Fallback for legacy deserialised targets that only stored `roll_off` points.
         if !self.roll_off.is_empty() && freq < self.low_hz {
             return interpolate(&self.roll_off, freq);
         }
-        self.reference_db + self.tilt_db_per_oct * (freq / 1000.0).log2()
+        self.passband_db_at(freq)
     }
 
     /// True in the main correction range (cuts and boosts).
@@ -131,6 +159,8 @@ impl Target {
             tilt_db_per_oct: options.tilt_db_per_oct,
             low_hz: GRID_LOW_HZ,
             high_hz: GRID_HIGH_HZ,
+            rolloff_fc_hz: 0.0,
+            rolloff_order: 0.0,
             roll_off: Vec::new(),
         };
         if let Some(r) = rolloff(fit, &t) {
@@ -142,16 +172,65 @@ impl Target {
         };
         if t.low_hz > CUT_FLOOR_HZ {
             let smooth = octave_average_db(fit, 1.0);
-            t.roll_off = fit
-                .freqs
-                .iter()
-                .zip(smooth)
-                .filter(|(f, _)| (CUT_FLOOR_HZ / 1.1..=t.low_hz).contains(*f))
-                .map(|(&f, d)| (f, d))
-                .collect();
+            let (fc, order, pts) = fit_smooth_rolloff(fit, &smooth, &t);
+            t.rolloff_fc_hz = fc;
+            t.rolloff_order = order;
+            t.roll_off = pts;
         }
         t
     }
+}
+
+/// Bounds on the speaker's fitted low-frequency roll-off slope (dB/octave): 12 dB/oct = 2nd-order
+/// sealed enclosure, 24 dB/oct = 4th-order ported enclosure.
+const ROLLOFF_SLOPE_MIN: f64 = 12.0;
+const ROLLOFF_SLOPE_MAX: f64 = 24.0;
+/// Fallback slope when the measurement has too few points below `low_hz` to estimate one.
+const ROLLOFF_SLOPE_DEFAULT: f64 = 18.0;
+
+/// Fits a smooth Butterworth high-pass roll-off `(fc_hz, order, sampled_points)` with its
+/// −3 dB corner at `target.low_hz`, rolling off monotonically at the speaker's measured
+/// enclosure slope (12–24 dB/oct) without being pulled upward by sub-bass room modes.
+fn fit_smooth_rolloff(
+    fit: &Response,
+    smooth_1oct: &[f64],
+    target: &Target,
+) -> (f64, f64, Vec<(f64, f64)>) {
+    // Use the 70th-percentile slope (lower 30th-percentile response envelope) below `low_hz` so
+    // a booming sub-bass room mode (like a +13 dB mode at 45 Hz) cannot drag the target upward.
+    let mut slopes: Vec<f64> = fit
+        .freqs
+        .iter()
+        .zip(smooth_1oct)
+        .filter(|&(&f, _)| f >= CUT_FLOOR_HZ && f <= target.low_hz * 0.80)
+        .filter_map(|(&f, &d)| {
+            let oct = (target.low_hz / f).log2();
+            let extra_drop = (target.passband_db_at(f) - d) - 3.0;
+            (oct > 0.2).then(|| extra_drop / oct)
+        })
+        .collect();
+    let slope = if slopes.is_empty() {
+        ROLLOFF_SLOPE_DEFAULT
+    } else {
+        slopes.sort_by(f64::total_cmp);
+        let idx = ((slopes.len() as f64 * 0.70).floor() as usize).min(slopes.len() - 1);
+        slopes[idx].clamp(ROLLOFF_SLOPE_MIN, ROLLOFF_SLOPE_MAX)
+    };
+    let order = slope / 6.0;
+    let fc = target.low_hz;
+
+    let lo_bound = CUT_FLOOR_HZ / 1.1;
+    let pts: Vec<(f64, f64)> = fit
+        .freqs
+        .iter()
+        .copied()
+        .filter(|&f| f >= lo_bound && f <= target.low_hz)
+        .map(|f| {
+            let drop = 10.0 * (1.0 + (fc / f.max(lo_bound)).powf(2.0 * order)).log10();
+            (f, target.passband_db_at(f) - drop)
+        })
+        .collect();
+    (fc, order, pts)
 }
 
 /// The speaker's treble limit: above it the octave-averaged response stays more than
@@ -295,5 +374,40 @@ mod tests {
             ..flat
         };
         assert_eq!(Target::for_response(&r, &fixed).high_hz, 10_000.0);
+    }
+
+    #[test]
+    fn rolloff_is_continuous_at_low_hz_and_strictly_monotonic_despite_sub_bass_mode() {
+        // Ported speaker rolling off at 75 Hz with a huge +15 dB room mode at 45 Hz.
+        let r = response(|f| {
+            let base = if f >= 75.0 {
+                80.0
+            } else {
+                80.0 - 18.0 * (75.0 / f).log2()
+            };
+            let mode = 15.0 * (-((f / 45.0).log2() * 14.0).powi(2)).exp();
+            base + mode
+        });
+        let t = Target::for_response(&r, &DesignOptions::default());
+        assert!(!t.roll_off.is_empty());
+        // No cliff at low_hz: just below low_hz must match passband(low_hz) within 0.05 dB.
+        let just_below = t.db_at(t.low_hz * 0.999);
+        let at_knee = t.db_at(t.low_hz);
+        assert!(
+            (at_knee - just_below).abs() < 0.05,
+            "cliff at low_hz ({:.1} Hz): below={just_below:.2}, knee={at_knee:.2}",
+            t.low_hz
+        );
+        // Strictly monotonic non-decreasing with frequency across the entire roll-off tail.
+        for pair in t.roll_off.windows(2) {
+            assert!(
+                pair[1].1 >= pair[0].1 - 1e-9,
+                "roll-off was not monotonic between {:.1} Hz ({:.2}) and {:.1} Hz ({:.2})",
+                pair[0].0,
+                pair[0].1,
+                pair[1].0,
+                pair[1].1
+            );
+        }
     }
 }
