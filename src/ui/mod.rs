@@ -239,6 +239,9 @@ fn step_hints(app: &App) -> &'static str {
                 "Enter measure   p placement   Esc back   q quit"
             }
         }
+        Step::Result if app.reviewing() && app.save.benchmark.is_done() => {
+            "Tab ch   m method   t/T tilt   h high limit   Enter/b compare & save   q quit"
+        }
         Step::Result if app.reviewing() && app.design_options.method.is_fir() => {
             "Tab channels   m method   t/T tilt   h high limit   d defaults   Enter save   q quit"
         }
@@ -246,12 +249,15 @@ fn step_hints(app: &App) -> &'static str {
             "Tab channels   m method   t/T tilt   h high limit   f/F filters   d defaults   Enter save   q quit"
         }
         Step::Result if app.design_options.method.is_fir() => {
-            "Tab channels   m method   t/T tilt   h high limit   d defaults   Enter save   Esc back"
+            "Tab ch   m method   t/T tilt   h high limit   b compare all   Enter save   Esc back"
         }
         Step::Result => {
-            "Tab channels   m method   t/T tilt   h high limit   f/F filters   d defaults   Enter save   Esc back"
+            "Tab ch   m method   t/T tilt   h high limit   f/F filters   b compare all   Enter save   Esc back"
         }
         Step::Save if app.measure.running() || app.batch_designing() => "s stop",
+        Step::Save if app.save.benchmark.is_done() => {
+            "↑/↓ inspect   Space pick   d curve/decay   l listen   a install   Tab ch   u undo   Enter/q done"
+        }
         Step::Save if app.save.applied().is_some() => {
             "v verify   b benchmark   p presets   u roll back   Tab ch   Enter/q keep   Esc back"
         }

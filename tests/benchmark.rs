@@ -172,6 +172,61 @@ fn save_screen_exports_presets_and_benchmarks_all_methods() {
     }
     let screen = render(&app);
     assert!(screen.contains("Benchmark complete"), "{screen}");
+    assert!(
+        screen.contains('█'),
+        "expected visual score bars:\n{screen}"
+    );
+
+    // Interactive Compare navigation: move to Raw, toggle Decay view, toggle back, live audition,
+    // stop audition cleanly, then pick 2 methods with Space and install both with `a`.
+    for _ in 0..=CorrectionMethod::ALL.len() {
+        press(&mut app, KeyCode::Up);
+    }
+    let raw_screen = render(&app);
+    assert!(raw_screen.contains("Raw (no EQ)"), "{raw_screen}");
+    press(&mut app, KeyCode::Char('d'));
+    let decay_screen = render(&app);
+    assert!(decay_screen.contains("bass decay"), "{decay_screen}");
+    press(&mut app, KeyCode::Char('d'));
+
+    // Move to first method, audition live (`l`), verify EQ host loaded it, then stop (`u`).
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Char('l'));
+    assert!(
+        sim.lock().expect("lock").eq.is_some(),
+        "live audition `l` must load preset into EQ host"
+    );
+    let live_screen = render(&app);
+    assert!(live_screen.contains("live"), "{live_screen}");
+    press(&mut app, KeyCode::Char('u'));
+    assert!(
+        sim.lock().expect("lock").eq.is_none(),
+        "stopping audition with `u` must restore EQ host"
+    );
+
+    // Ensure two methods are picked with Space, then install both with `a`.
+    let need_toggle_first = match &app.save.benchmark {
+        BenchmarkState::Done { selected, .. } => !selected[0],
+        _ => false,
+    };
+    if need_toggle_first {
+        press(&mut app, KeyCode::Char(' '));
+    }
+    press(&mut app, KeyCode::Down);
+    let need_toggle_second = match &app.save.benchmark {
+        BenchmarkState::Done { selected, .. } => !selected[1],
+        _ => false,
+    };
+    if need_toggle_second {
+        press(&mut app, KeyCode::Char(' '));
+    }
+    press(&mut app, KeyCode::Char('a'));
+    assert!(app.save.error.is_none(), "{:?}", app.save.error);
+    assert!(app.save.applied().is_some(), "primary pick installed");
+    assert!(
+        !app.save.extra_installed.is_empty(),
+        "secondary pick must also be saved in EQ host"
+    );
 
     // Reviewing that saved session must automatically reload all saved benchmark captures so
     // the user can inspect and compare them without re-measuring.
@@ -196,10 +251,14 @@ fn save_screen_exports_presets_and_benchmarks_all_methods() {
         panic!("expected reloaded benchmark preserved on entering Save");
     };
     assert_eq!(reloaded.len(), CorrectionMethod::ALL.len());
+    let reviewed_screen = render(&reviewed);
+    assert!(
+        reviewed_screen.contains("Benchmark complete"),
+        "{reviewed_screen}"
+    );
 
-    // Installing a preset, starting a benchmark, and aborting mid-run with `s` must restore
+    // Starting a benchmark while a preset is installed and aborting mid-run with `s` must restore
     // the installed preset rather than leaving a temporary benchmark preset loaded.
-    press(&mut app, KeyCode::Char('a'));
     let installed_name = app.save.applied().expect("applied").preset_name.clone();
     let installed_eq = sim
         .lock()

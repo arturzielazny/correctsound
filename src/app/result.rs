@@ -174,6 +174,21 @@ impl App {
                 });
             }
             KeyCode::Char('d') => *o = DesignOptions::default(),
+            KeyCode::Char('b') => {
+                self.settle_design();
+                self.go(Step::Save);
+                if !self.save.benchmark.is_done() && !self.save.benchmark.is_loading() {
+                    if self.can_apply() {
+                        self.start_benchmark();
+                    } else {
+                        self.message = Some(format!(
+                            "Benchmarking measures through {}, which is not running.",
+                            self.eq_host_name()
+                        ));
+                    }
+                }
+                return;
+            }
             KeyCode::Enter => {
                 // Saving takes the design for the options as they are now.
                 self.settle_design();

@@ -90,7 +90,7 @@ pub(super) fn decay(frame: &mut Frame<'_>, area: Rect, app: &App, gfx: &mut Grap
     use crate::dsp::decay::FADE_DB;
     let c = app.view_channel;
     let name = Channel::BOTH[c].name();
-    let Some(w) = app.waterfall(c) else {
+    let Some((method_label, w)) = app.active_waterfall(c) else {
         frame.render_widget(
             Paragraph::new("Not measured yet.").block(panel("Decay")),
             area,
@@ -103,16 +103,21 @@ pub(super) fn decay(frame: &mut Frame<'_>, area: Rect, app: &App, gfx: &mut Grap
     let top = (0..2)
         .filter_map(|ch| app.waterfall(ch))
         .map(|w| w.peak())
-        .fold(0.0, f64::max);
+        .fold(0.0, f64::max)
+        .max(w.peak());
     let slices: Vec<Vec<f64>> = (0..w.power.len())
         .map(|k| w.slice_db_from(k, top).db)
         .collect();
     let ringing = w.ringing(30.0);
     let marks: Vec<f64> = ringing.iter().take(4).map(|r| r.hz).collect();
+    let title = match method_label {
+        Some(m) => format!("{name} speaker ({m}): how the bass fades (Tab to switch)"),
+        None => format!("{name} speaker: how the bass fades (Tab to switch)"),
+    };
     plot::draw_decay(
         frame,
         chart,
-        &format!("{name} speaker: how the bass fades (Tab to switch)"),
+        &title,
         plot::Decay {
             times_ms: &w.times_ms,
             freqs: &w.freqs,

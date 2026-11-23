@@ -38,73 +38,7 @@ impl App {
         let Some(design) = self.design.clone() else {
             return;
         };
-        let header = format!(
-            "CorrectSound report, {}\nOutput: {}\nMic: {}{}",
-            chrono::Local::now().format("%Y-%m-%d %H:%M"),
-            self.sink()
-                .map(|s| s.description.clone())
-                .unwrap_or_default(),
-            self.cal
-                .as_ref()
-                .and_then(|c| c.serial.clone())
-                .unwrap_or_else(|| "unknown".into()),
-            if self.simulated() { " (simulated)" } else { "" }
-        );
-        let report_text = format!(
-            "{}\n{}",
-            export::report(&design, &header),
-            crate::insights::text(&self.curiosities)
-        );
-        let responses = self.measure.responses.clone();
-        let result = (|| -> Result<Vec<PathBuf>> {
-            let session = self.session()?;
-            let mut written = Vec::new();
-            if let Some(stereo) = design.eq.exported_fir_samples() {
-                let irs_path = session.dir().join("CorrectSound.irs");
-                crate::session::write_stereo_wav(&irs_path, &stereo)?;
-                written.push(irs_path);
-                let json = serde_json::to_string_pretty(&export::easyeffects_convolver_preset(
-                    "CorrectSound",
-                ))
-                .unwrap_or_default();
-                session.write("CorrectSound.json", &json)?;
-                written.push(session.dir().join("CorrectSound.json"));
-            } else {
-                for (name, text) in [
-                    ("left.txt", export::apo_text(&design.eq, 0)),
-                    ("right.txt", export::apo_text(&design.eq, 1)),
-                    (
-                        "CorrectSound.json",
-                        serde_json::to_string_pretty(&export::easyeffects_preset(&design.eq))
-                            .unwrap_or_default(),
-                    ),
-                ] {
-                    session.write(name, &text)?;
-                    written.push(session.dir().join(name));
-                }
-            }
-            session.write("report.txt", &report_text)?;
-            written.push(session.dir().join("report.txt"));
-            for (c, r) in responses.iter().enumerate() {
-                if let Some(r) = r {
-                    let name = if c == 0 {
-                        "left-response"
-                    } else {
-                        "right-response"
-                    };
-                    session.save_response(name, &r.display)?;
-                }
-            }
-            for (c, ch) in design.channels.iter().enumerate() {
-                let name = Channel::BOTH[c].name().to_lowercase();
-                session.save_response(&format!("{name}-predicted"), &ch.predicted)?;
-            }
-            Ok(written)
-        })();
-        match result {
-            Ok(w) => self.save.written = w,
-            Err(e) => self.save.error = Some(format!("{e:#}")),
-        }
+        self.write_design_files(&design);
     }
 
     /// True when the apply step is available.
@@ -126,9 +60,14 @@ impl App {
                     Some(output) => format!(", and loads it by itself for {output}"),
                     None => String::new(),
                 };
+                let extras = if self.save.extra_installed.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Also saved: {}.", self.save.extra_installed.join(", "))
+                };
                 lines.push(format!(
-                    "The EQ stays installed: {host} has the preset {} loaded{auto}. Your previous \
-                     {host} settings are backed up in {}.",
+                    "The EQ stays installed: {host} has the preset {} loaded{auto}.{extras} Your \
+                     previous {host} settings are backed up in {}.",
                     a.preset_name,
                     a.backup_dir.display()
                 ));
@@ -182,6 +121,9 @@ impl App {
             }
             return;
         }
+        if self.save.benchmark.is_done() && self.key_compare(code) {
+            return;
+        }
         match code {
             KeyCode::Tab => self.show_next_channels(),
             KeyCode::Char('a') if self.can_apply() && self.save.applied().is_none() => self.apply(),
@@ -231,8 +173,322 @@ impl App {
                     format!("Verify measures through {host}, which is not running.")
                 });
             }
-            KeyCode::Enter => self.quit = true,
+            KeyCode::Enter => {
+                self.restore_audition_if_active();
+                self.quit = true;
+            }
             _ => {}
+        }
+    }
+
+    /// Handles interactive Compare & Audition keys when [`BenchmarkState::Done`] is active.
+    /// Returns `true` when the key was handled.
+    fn key_compare(&mut self, code: KeyCode) -> bool {
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let BenchmarkState::Done { cursor, .. } = &mut self.save.benchmark {
+                    *cursor = cursor.saturating_sub(1);
+                }
+                true
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let BenchmarkState::Done {
+                    cursor, entries, ..
+                } = &mut self.save.benchmark
+                {
+                    *cursor = (*cursor + 1).min(entries.len());
+                }
+                true
+            }
+            KeyCode::Char(' ') => {
+                if let BenchmarkState::Done {
+                    cursor, selected, ..
+                } = &mut self.save.benchmark
+                    && *cursor >= 1
+                    && let Some(slot) = selected.get_mut(*cursor - 1)
+                {
+                    *slot = !*slot;
+                }
+                true
+            }
+            KeyCode::Char('d') => {
+                if let BenchmarkState::Done { chart, .. } = &mut self.save.benchmark {
+                    *chart = match *chart {
+                        CompareChart::Response => CompareChart::Decay,
+                        CompareChart::Decay => CompareChart::Response,
+                    };
+                }
+                true
+            }
+            KeyCode::Char('l') => {
+                if self.can_apply() {
+                    self.audition_highlighted();
+                } else {
+                    self.message = Some(format!(
+                        "{} is not running; cannot audition presets live.",
+                        self.eq_host_name()
+                    ));
+                }
+                true
+            }
+            KeyCode::Char('a') => {
+                if self.can_apply() {
+                    self.install_benchmark_selection();
+                } else {
+                    self.message = Some(format!(
+                        "{} is not running; cannot install presets.",
+                        self.eq_host_name()
+                    ));
+                }
+                true
+            }
+            KeyCode::Char('u')
+                if self.save.applied().is_none() && self.save.audition_applied.is_some() =>
+            {
+                self.restore_audition_if_active();
+                self.message = Some(format!(
+                    "Stopped live audition; {} is back to how it was.",
+                    self.eq_host_name()
+                ));
+                true
+            }
+            KeyCode::Char('b') if self.can_apply() => {
+                self.restore_audition_if_active();
+                self.start_benchmark();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Loads the currently highlighted Compare row (loudness-matched, including Raw) into the
+    /// EQ host temporarily for live A/B listening without touching autoload.
+    fn audition_highlighted(&mut self) {
+        let (cursor, eq, name) = match &self.save.benchmark {
+            BenchmarkState::Done {
+                cursor,
+                raw_preamp_db,
+                entries,
+                ..
+            } => {
+                if *cursor == 0 {
+                    let flat = crate::eq::EqSet {
+                        preamp_db: *raw_preamp_db,
+                        trim_db: [0.0, 0.0],
+                        channels: [Vec::new(), Vec::new()],
+                        fir: None,
+                    };
+                    (0usize, flat, "CoSo-Try-raw".to_owned())
+                } else if let Some(entry) = entries.get(*cursor - 1) {
+                    (
+                        *cursor,
+                        entry.design.eq.clone(),
+                        format!("CoSo-Try-{}", entry.method.slug()),
+                    )
+                } else {
+                    return;
+                }
+            }
+            _ => return,
+        };
+        let parent = match self.session() {
+            Ok(s) => s.dir().to_path_buf(),
+            Err(e) => {
+                self.set_error(&e);
+                return;
+            }
+        };
+        match self.system.load_temporary_eq(&eq, &name, &parent) {
+            Ok(applied) => {
+                if self.save.audition_applied.is_none() {
+                    self.save.audition_applied = Some(applied);
+                }
+                if let BenchmarkState::Done { auditioning, .. } = &mut self.save.benchmark {
+                    *auditioning = Some(cursor);
+                }
+                self.save.error = None;
+                self.message = None;
+            }
+            Err(e) => self.save.error = Some(format!("Auditioning {name}: {e:#}")),
+        }
+    }
+
+    /// Restores the EQ host if a live audition (`l`) changed it and the user did not install.
+    pub(super) fn restore_audition_if_active(&mut self) {
+        let Some(audition) = self.save.audition_applied.take() else {
+            return;
+        };
+        if let BenchmarkState::Done { auditioning, .. } = &mut self.save.benchmark {
+            *auditioning = None;
+        }
+        let restore = if let Some(installed) = self.save.applied().cloned() {
+            self.system.reload_preset(&installed)
+        } else {
+            self.system.undo_eq(&audition).map(|_| ())
+        };
+        if let Err(e) = restore {
+            self.save.error = Some(format!("Could not restore {}: {e:#}", self.eq_host_name()));
+        }
+    }
+
+    /// Installs the checked benchmark preset(s): the primary pick is loaded and set as
+    /// autoload (plus written to the session directory), and any additional checked picks are
+    /// saved cleanly alongside it in the EQ host.
+    fn install_benchmark_selection(&mut self) {
+        let picks: Vec<(CorrectionMethod, Design)> = match &self.save.benchmark {
+            BenchmarkState::Done {
+                cursor,
+                entries,
+                selected,
+                ..
+            } => {
+                let mut indices: Vec<usize> = selected
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &on)| on.then_some(i))
+                    .collect();
+                if indices.is_empty() {
+                    if *cursor >= 1 && *cursor <= entries.len() {
+                        indices.push(*cursor - 1);
+                    } else {
+                        self.apply();
+                        return;
+                    }
+                }
+                // Highlighted checked method becomes primary (autoload); otherwise first checked.
+                if *cursor >= 1
+                    && let Some(pos) = indices.iter().position(|&i| i == *cursor - 1)
+                {
+                    let primary = indices.remove(pos);
+                    indices.insert(0, primary);
+                }
+                indices
+                    .into_iter()
+                    .filter_map(|i| entries.get(i).map(|e| (e.method, e.design.clone())))
+                    .collect()
+            }
+            _ => {
+                self.apply();
+                return;
+            }
+        };
+        let Some((_, primary_design)) = picks.first().cloned() else {
+            return;
+        };
+        let Some(sink) = self.sink().cloned() else {
+            self.save.error = Some("no output device selected".into());
+            return;
+        };
+        let parent = match self.session() {
+            Ok(s) => s.dir().to_path_buf(),
+            Err(e) => {
+                self.set_error(&e);
+                return;
+            }
+        };
+
+        // Write session files for the primary selected design (preserving benchmark state).
+        self.design = Some(primary_design.clone());
+        self.design_options.method = primary_design.options.method;
+        self.write_design_files(&primary_design);
+
+        match self.system.apply_eq(&primary_design.eq, &parent, &sink) {
+            Ok(applied) => {
+                let mut extras = Vec::new();
+                for (method, design) in picks.iter().skip(1) {
+                    let extra_name = format!("{}-{}", applied.preset_name, method.slug());
+                    match self.system.save_named_preset(&design.eq, &extra_name) {
+                        Ok(_) => extras.push(extra_name),
+                        Err(e) => {
+                            self.save.error = Some(format!("Saving {extra_name}: {e:#}"));
+                            break;
+                        }
+                    }
+                }
+                self.save.audition_applied = None;
+                if let BenchmarkState::Done { auditioning, .. } = &mut self.save.benchmark {
+                    *auditioning = None;
+                }
+                self.save.extra_installed = extras;
+                self.save.install = InstallState::Installed {
+                    applied,
+                    verify: None,
+                };
+                self.message = None;
+            }
+            Err(e) => self.save.error = Some(format!("{e:#}")),
+        }
+    }
+
+    /// Writes `CorrectSound.*`, `report.txt`, and response CSVs for `design` into the session
+    /// without resetting `self.save.benchmark` or `self.save.install`.
+    fn write_design_files(&mut self, design: &Design) {
+        let header = format!(
+            "CorrectSound report, {}\nOutput: {}\nMic: {}{}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M"),
+            self.sink()
+                .map(|s| s.description.clone())
+                .unwrap_or_default(),
+            self.cal
+                .as_ref()
+                .and_then(|c| c.serial.clone())
+                .unwrap_or_else(|| "unknown".into()),
+            if self.simulated() { " (simulated)" } else { "" }
+        );
+        let report_text = format!(
+            "{}\n{}",
+            export::report(design, &header),
+            crate::insights::text(&self.curiosities)
+        );
+        let responses = self.measure.responses.clone();
+        let result = (|| -> Result<Vec<PathBuf>> {
+            let session = self.session()?;
+            let mut written = Vec::new();
+            if let Some(stereo) = design.eq.exported_fir_samples() {
+                let irs_path = session.dir().join("CorrectSound.irs");
+                crate::session::write_stereo_wav(&irs_path, &stereo)?;
+                written.push(irs_path);
+                let json = serde_json::to_string_pretty(&export::easyeffects_convolver_preset(
+                    "CorrectSound",
+                ))
+                .unwrap_or_default();
+                session.write("CorrectSound.json", &json)?;
+                written.push(session.dir().join("CorrectSound.json"));
+            } else {
+                for (name, text) in [
+                    ("left.txt", export::apo_text(&design.eq, 0)),
+                    ("right.txt", export::apo_text(&design.eq, 1)),
+                    (
+                        "CorrectSound.json",
+                        serde_json::to_string_pretty(&export::easyeffects_preset(&design.eq))
+                            .unwrap_or_default(),
+                    ),
+                ] {
+                    session.write(name, &text)?;
+                    written.push(session.dir().join(name));
+                }
+            }
+            session.write("report.txt", &report_text)?;
+            written.push(session.dir().join("report.txt"));
+            for (c, r) in responses.iter().enumerate() {
+                if let Some(r) = r {
+                    let name = if c == 0 {
+                        "left-response"
+                    } else {
+                        "right-response"
+                    };
+                    session.save_response(name, &r.display)?;
+                }
+            }
+            for (c, ch) in design.channels.iter().enumerate() {
+                let name = Channel::BOTH[c].name().to_lowercase();
+                session.save_response(&format!("{name}-predicted"), &ch.predicted)?;
+            }
+            Ok(written)
+        })();
+        match result {
+            Ok(w) => self.save.written = w,
+            Err(e) => self.save.error = Some(format!("{e:#}")),
         }
     }
 
@@ -665,6 +921,11 @@ impl App {
         match self.system.undo_eq(applied) {
             Ok(done) => {
                 self.save.install = InstallState::RolledBack(done);
+                self.save.extra_installed.clear();
+                self.save.audition_applied = None;
+                if let BenchmarkState::Done { auditioning, .. } = &mut self.save.benchmark {
+                    *auditioning = None;
+                }
                 self.measure.verify = [None, None];
                 self.save.error = None;
             }

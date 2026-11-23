@@ -451,6 +451,7 @@ impl Drop for App {
     fn drop(&mut self) {
         self.measure.cancel();
         self.abort_benchmark_if_running();
+        self.restore_audition_if_active();
         if let Some(job) = self.eq_bypass_job.take() {
             let _ = crate::background::wait(&job);
         }
@@ -728,6 +729,7 @@ impl App {
                 self.measure.cancel();
                 self.batch_job = None;
                 self.abort_benchmark_if_running();
+                self.restore_audition_if_active();
                 self.placement = None;
             }
             _ => {}
@@ -775,6 +777,7 @@ impl App {
             if matches!(key.code, KeyCode::Char('c' | 'C')) {
                 self.measure.cancel();
                 self.abort_benchmark_if_running();
+                self.restore_audition_if_active();
                 self.quit = true;
             }
             return;
@@ -828,6 +831,7 @@ impl App {
             KeyCode::Char('q') => {
                 self.measure.cancel();
                 self.abort_benchmark_if_running();
+                self.restore_audition_if_active();
                 self.quit = true;
                 return;
             }
@@ -947,6 +951,24 @@ impl App {
             .map(|a| &a.waterfall)
             .collect();
         crate::dsp::decay::Waterfall::average(&all)
+    }
+
+    /// Waterfall to show in the Decay overlay (`w`): the highlighted benchmarked method's
+    /// post-EQ waterfall when inspecting Compare results on `Step::Save`, else the room's.
+    #[must_use]
+    pub fn active_waterfall(
+        &self,
+        c: usize,
+    ) -> Option<(Option<&'static str>, crate::dsp::decay::Waterfall)> {
+        if self.step == Step::Save
+            && let Some(entry) = self.save.benchmark.highlighted_entry()
+        {
+            return Some((
+                Some(entry.method.label()),
+                entry.analyses[c].waterfall.clone(),
+            ));
+        }
+        self.waterfall(c).map(|w| (None, w))
     }
 
     /// The room modes heard from speaker `c`, merged over its mic positions.
