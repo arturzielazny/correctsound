@@ -240,19 +240,19 @@ fn step_hints(app: &App) -> &'static str {
             }
         }
         Step::Result if app.reviewing() && app.save.benchmark.is_done() => {
-            "Tab ch   m method   t/T tilt   h high limit   Enter/b compare & save   q quit"
+            "Tab ch   m method   p target   t/T tilt   h limit   Enter/b compare   q quit"
         }
         Step::Result if app.reviewing() && app.design_options.method.is_fir() => {
-            "Tab channels   m method   t/T tilt   h high limit   d defaults   Enter save   q quit"
+            "Tab ch   m method   p target   t/T tilt   h limit   d defaults   Enter save   q quit"
         }
         Step::Result if app.reviewing() => {
-            "Tab channels   m method   t/T tilt   h high limit   f/F filters   d defaults   Enter save   q quit"
+            "Tab ch   m method   p target   t/T tilt   h limit   f/F filters   d defaults   Enter save   q quit"
         }
         Step::Result if app.design_options.method.is_fir() => {
-            "Tab ch   m method   t/T tilt   h high limit   b compare all   Enter save   Esc back"
+            "Tab ch   m method   p target   t/T tilt   h limit   b compare   Enter save   Esc back"
         }
         Step::Result => {
-            "Tab ch   m method   t/T tilt   h high limit   f/F filters   b compare all   Enter save   Esc back"
+            "Tab ch   m method   p target   t/T tilt   h limit   f/F filters   b compare   Enter save   Esc back"
         }
         Step::Save if app.measure.running() || app.batch_designing() => "s stop",
         Step::Save if app.save.benchmark.is_done() && app.save.applied().is_some() => {

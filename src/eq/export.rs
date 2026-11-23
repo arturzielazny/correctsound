@@ -197,8 +197,9 @@ pub fn report(design: &Design, header: &str) -> String {
     let o = &design.options;
     let _ = writeln!(
         s,
-        "Target tilt {:.1} dB/oct, high limit {}, filters {}, method {} ({})",
+        "Target tilt {:.1} dB/oct ({}), high limit {}, filters {}, method {} ({})",
         o.tilt_db_per_oct,
+        o.target_preset.short_label(),
         o.high_limit_label(),
         o.filters_label(),
         o.method.label(),

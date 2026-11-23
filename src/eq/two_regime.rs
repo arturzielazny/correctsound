@@ -874,9 +874,7 @@ mod tests {
             tilt_db_per_oct: -0.5,
             low_hz: 60.0,
             high_hz: 20_000.0,
-            rolloff_fc_hz: 0.0,
-            rolloff_order: 0.0,
-            roll_off: Vec::new(),
+            ..Target::default()
         };
         // Large ineligible positive residual at 75 Hz (< 1.5 * 60 = 90 Hz) plus a real -6 dB
         // modal peak needing a cut at 140 Hz.

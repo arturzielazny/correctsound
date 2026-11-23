@@ -115,9 +115,12 @@ enum Command {
     Fit {
         /// Session directory (printed when the wizard exits).
         session: PathBuf,
-        /// Target slope in dB/octave (0 = flat).
-        #[arg(long, default_value_t = -0.5, allow_hyphen_values = true)]
-        tilt: f64,
+        /// Target-curve preset: studio, natural (default), or warm.
+        #[arg(long, default_value = "natural")]
+        target: correctsound::eq::target::TargetPreset,
+        /// Target slope in dB/octave (default: the target preset's slope).
+        #[arg(long, allow_hyphen_values = true)]
+        tilt: Option<f64>,
         /// Highest corrected frequency in Hz (default: each speaker's treble limit).
         #[arg(long)]
         high_limit: Option<f64>,
@@ -158,13 +161,15 @@ fn main() -> Result<()> {
         Some(Command::Meter { seconds }) => meter(seconds, cli.cal_file.as_deref(), cli.spl_offset),
         Some(Command::Fit {
             session,
+            target,
             tilt,
             high_limit,
             filters,
             method,
         }) => fit(
             &session,
-            tilt,
+            target,
+            tilt.unwrap_or_else(|| target.default_tilt()),
             high_limit,
             filters,
             method,
@@ -546,6 +551,7 @@ fn meter(seconds: u64, cal_file: Option<&std::path::Path>, spl_offset: Option<f6
 
 fn fit(
     dir: &std::path::Path,
+    target_preset: correctsound::eq::target::TargetPreset,
     tilt: f64,
     high_limit: Option<f64>,
     filters: Option<usize>,
@@ -598,6 +604,7 @@ fn fit(
     let [l, r] = measured;
     let ((l, l_runs), (r, r_runs)) = (l?, r?);
     let options = DesignOptions {
+        target_preset,
         tilt_db_per_oct: tilt,
         high_limit_hz: high_limit,
         max_filters: filters,

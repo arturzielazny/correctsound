@@ -912,9 +912,8 @@ mod tests {
             tilt_db_per_oct: 0.0,
             low_hz: 160.0,
             high_hz: 300.0,
-            rolloff_fc_hz: 0.0,
-            rolloff_order: 0.0,
             roll_off: vec![(25.0, 60.0), (160.0, 74.0)],
+            ..Target::default()
         };
         let mut boost = Filter::peaking(250.0, 4.0, 1.5);
         constrain(&mut boost, &target);
@@ -952,9 +951,7 @@ mod tests {
             tilt_db_per_oct: 0.0,
             low_hz: 30.0,
             high_hz: 20_000.0,
-            rolloff_fc_hz: 0.0,
-            rolloff_order: 0.0,
-            roll_off: Vec::new(),
+            ..Target::default()
         };
         let mut filters = vec![
             Filter::peaking(121.2, -12.0, 5.0),
@@ -980,6 +977,7 @@ mod tests {
         let target = Target::for_response(
             &m,
             &DesignOptions {
+                target_preset: crate::eq::target::TargetPreset::Studio,
                 tilt_db_per_oct: 0.0,
                 ..DesignOptions::default()
             },

@@ -1,5 +1,9 @@
 //! Target curve and the frequency range the correction applies to.
 
+use std::fmt;
+use std::str::FromStr;
+
+use anyhow::bail;
 use serde::{Deserialize, Serialize};
 
 use super::method::CorrectionMethod;
@@ -7,9 +11,122 @@ use crate::dsp::spectrum::{
     GRID_HIGH_HZ, GRID_LOW_HZ, POINTS_PER_OCTAVE, Response, octave_average_db,
 };
 
+/// Named target-curve profiles combining bass warmth and treble slope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum TargetPreset {
+    /// Neutral straight slope (−0.5 dB/oct, no bass shelf): studio-monitor balance.
+    Studio,
+    /// Harman-inspired living-room balance (+3 dB smooth bass shelf below 120 Hz, −0.5 dB/oct).
+    #[default]
+    Natural,
+    /// Fuller low-end warmth for quiet/moderate listening (+5 dB shelf below 130 Hz, −0.75 dB/oct).
+    Warm,
+}
+
+impl TargetPreset {
+    /// All target presets in cycle order.
+    pub const ALL: &'static [Self] = &[Self::Studio, Self::Natural, Self::Warm];
+
+    /// Short display name shown in the UI and reports.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Studio => "Studio",
+            Self::Natural => "Natural",
+            Self::Warm => "Warm",
+        }
+    }
+
+    /// Concise UI tag describing the bass shelf.
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Studio => "Studio (0 dB)",
+            Self::Natural => "Natural (+3 dB)",
+            Self::Warm => "Warm (+5 dB)",
+        }
+    }
+
+    /// Lowercase ASCII identifier for CLI flags.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Studio => "studio",
+            Self::Natural => "natural",
+            Self::Warm => "warm",
+        }
+    }
+
+    /// Low-frequency shelf boost in dB (0 dB for [`Self::Studio`]).
+    #[must_use]
+    pub const fn bass_shelf_db(self) -> f64 {
+        match self {
+            Self::Studio => 0.0,
+            Self::Natural => 3.0,
+            Self::Warm => 5.0,
+        }
+    }
+
+    /// Half-boost corner frequency of the smooth bass shelf, Hz.
+    #[must_use]
+    pub const fn bass_shelf_hz(self) -> f64 {
+        match self {
+            Self::Studio | Self::Natural => 120.0,
+            Self::Warm => 130.0,
+        }
+    }
+
+    /// Default broadband tilt (dB/octave) paired with this preset.
+    #[must_use]
+    pub const fn default_tilt(self) -> f64 {
+        match self {
+            Self::Studio | Self::Natural => -0.5,
+            Self::Warm => -0.75,
+        }
+    }
+
+    /// Next preset in [`Self::ALL`], wrapping around.
+    #[must_use]
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|&p| p == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+
+    /// Previous preset in [`Self::ALL`], wrapping around.
+    #[must_use]
+    pub fn prev(self) -> Self {
+        let i = Self::ALL.iter().position(|&p| p == self).unwrap_or(0);
+        Self::ALL[(i + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
+impl fmt::Display for TargetPreset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.slug())
+    }
+}
+
+impl FromStr for TargetPreset {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "studio" | "flat" => Ok(Self::Studio),
+            "natural" | "harman" => Ok(Self::Natural),
+            "warm" => Ok(Self::Warm),
+            other => {
+                bail!("unknown target preset {other:?}; expected one of: studio, natural, warm")
+            }
+        }
+    }
+}
+
 /// User-adjustable design options.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DesignOptions {
+    /// Target-curve preset (Studio, Natural, Warm), setting bass warmth and default tilt.
+    #[serde(default)]
+    pub target_preset: TargetPreset,
     /// Target slope in dB per octave, pivoting at 1 kHz (0 = flat).
     pub tilt_db_per_oct: f64,
     /// Highest corrected frequency; `None`: each speaker's treble limit.
@@ -23,10 +140,10 @@ pub struct DesignOptions {
 
 impl Default for DesignOptions {
     fn default() -> Self {
+        let target_preset = TargetPreset::default();
         Self {
-            // A gentle downward slope: what a speaker that is flat on axis measures like in
-            // a room (it beams more at high frequencies), and what listeners prefer.
-            tilt_db_per_oct: -0.5,
+            target_preset,
+            tilt_db_per_oct: target_preset.default_tilt(),
             high_limit_hz: None,
             max_filters: None,
             method: CorrectionMethod::default(),
@@ -75,10 +192,20 @@ pub const CUT_FLOOR_HZ: f64 = 25.0;
 /// fitted Butterworth high-pass curve matching the speaker's natural enclosure slope (12–24
 /// dB/oct), and only peaks above it are cut: reducing sub-bass boom without asking the
 /// woofer for extra excursion or creating a step at `low_hz`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+fn default_shelf_hz() -> f64 {
+    120.0
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Target {
     pub reference_db: f64,
     pub tilt_db_per_oct: f64,
+    /// Smooth low-end bass shelf boost in dB (0 for Studio, +3 Natural, +5 Warm).
+    #[serde(default)]
+    pub bass_shelf_db: f64,
+    /// Half-boost corner frequency of the smooth bass shelf, Hz.
+    #[serde(default = "default_shelf_hz")]
+    pub bass_shelf_hz: f64,
     pub low_hz: f64,
     pub high_hz: f64,
     /// Smooth −3 dB corner frequency (Hz) of the speaker's natural bass roll-off (`0` when
@@ -96,10 +223,28 @@ pub struct Target {
 }
 
 impl Target {
-    /// Passband target level in dB at `freq` (before the speaker's natural bass roll-off).
+    /// Un-shelved reference slope in dB at `freq` (used to detect the speaker's physical
+    /// low/high roll-off independently of user bass warmth).
+    #[must_use]
+    pub fn slope_db_at(&self, freq: f64) -> f64 {
+        self.reference_db + self.tilt_db_per_oct * (freq / 1000.0).log2()
+    }
+
+    /// Smooth bass shelf boost (dB) at `freq`: full `bass_shelf_db` well below `bass_shelf_hz`,
+    /// half at `bass_shelf_hz`, and near 0 dB in the midrange (`> 300 Hz`).
+    #[must_use]
+    pub fn bass_shelf_at(&self, freq: f64) -> f64 {
+        if self.bass_shelf_db.abs() < 1e-9 || self.bass_shelf_hz <= 0.0 {
+            return 0.0;
+        }
+        let x = (freq / self.bass_shelf_hz).log2();
+        self.bass_shelf_db / (1.0 + (2.5 * x).exp())
+    }
+
+    /// Passband target level in dB at `freq` (including bass shelf, before speaker roll-off).
     #[must_use]
     pub fn passband_db_at(&self, freq: f64) -> f64 {
-        self.reference_db + self.tilt_db_per_oct * (freq / 1000.0).log2()
+        self.slope_db_at(freq) + self.bass_shelf_at(freq)
     }
 
     /// Natural speaker high-pass attenuation (dB, ≥ 0) at `freq`, smooth (`C∞`) across `low_hz`.
@@ -157,6 +302,8 @@ impl Target {
         let mut t = Self {
             reference_db: fit.mean_between(REFERENCE_BAND.0, REFERENCE_BAND.1),
             tilt_db_per_oct: options.tilt_db_per_oct,
+            bass_shelf_db: options.target_preset.bass_shelf_db(),
+            bass_shelf_hz: options.target_preset.bass_shelf_hz(),
             low_hz: GRID_LOW_HZ,
             high_hz: GRID_HIGH_HZ,
             rolloff_fc_hz: 0.0,
@@ -205,7 +352,7 @@ fn fit_smooth_rolloff(
         .filter(|&(&f, _)| f >= CUT_FLOOR_HZ && f <= target.low_hz * 0.80)
         .filter_map(|(&f, &d)| {
             let oct = (target.low_hz / f).log2();
-            let extra_drop = (target.passband_db_at(f) - d) - 3.0;
+            let extra_drop = (target.slope_db_at(f) - d) - 3.0;
             (oct > 0.2).then(|| extra_drop / oct)
         })
         .collect();
@@ -243,7 +390,7 @@ fn treble_limit(response: &Response, target: &Target) -> f64 {
         .freqs
         .iter()
         .zip(octave_average_db(response, 1.0))
-        .map(|(&f, d)| d - target.db_at(f))
+        .map(|(&f, d)| d - target.slope_db_at(f))
         .collect();
     let last_ok = response
         .freqs
@@ -283,7 +430,7 @@ fn rolloff(response: &Response, target: &Target) -> Option<f64> {
         .freqs
         .iter()
         .zip(&response.db)
-        .map(|(&f, &d)| d - target.db_at(f))
+        .map(|(&f, &d)| d - target.slope_db_at(f))
         .collect();
     let half = (POINTS_PER_OCTAVE / 2.0).round() as usize;
     let start = response
@@ -409,5 +556,60 @@ mod tests {
                 pair[1].1
             );
         }
+    }
+
+    #[test]
+    fn target_presets_keep_speaker_rolloff_invariant_and_add_smooth_bass_shelf() {
+        for &p in TargetPreset::ALL {
+            assert_eq!(p.slug().parse::<TargetPreset>().expect("parse"), p);
+            assert_eq!(p.next().prev(), p);
+            assert_eq!(p.prev().next(), p);
+        }
+        let r = response(|f| {
+            if f >= 70.0 {
+                80.0
+            } else {
+                80.0 - 18.0 * (70.0 / f).log2()
+            }
+        });
+        let studio = Target::for_response(
+            &r,
+            &DesignOptions {
+                target_preset: TargetPreset::Studio,
+                tilt_db_per_oct: -0.5,
+                ..DesignOptions::default()
+            },
+        );
+        let natural = Target::for_response(
+            &r,
+            &DesignOptions {
+                target_preset: TargetPreset::Natural,
+                tilt_db_per_oct: -0.5,
+                ..DesignOptions::default()
+            },
+        );
+        let warm = Target::for_response(
+            &r,
+            &DesignOptions {
+                target_preset: TargetPreset::Warm,
+                tilt_db_per_oct: -0.5,
+                ..DesignOptions::default()
+            },
+        );
+        // Same physical speaker roll-off across all 3 presets.
+        assert!((studio.low_hz - natural.low_hz).abs() < 1e-9);
+        assert!((studio.low_hz - warm.low_hz).abs() < 1e-9);
+        // Smooth bass warmth below 120 Hz, vanishing cleanly in the midrange.
+        let gain_nat_80 = natural.db_at(80.0) - studio.db_at(80.0);
+        let gain_warm_80 = warm.db_at(80.0) - studio.db_at(80.0);
+        assert!(
+            (2.0..=2.8).contains(&gain_nat_80),
+            "natural +80 Hz: {gain_nat_80}"
+        );
+        assert!(
+            (3.8..=4.8).contains(&gain_warm_80),
+            "warm +80 Hz: {gain_warm_80}"
+        );
+        assert!((natural.db_at(1000.0) - studio.db_at(1000.0)).abs() < 0.02);
     }
 }

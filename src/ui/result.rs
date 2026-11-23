@@ -87,6 +87,10 @@ fn side_panel(frame: &mut Frame<'_>, side: Rect, app: &App, design: &Design, gfx
     let mut lines = vec![
         Line::from(format!("Method       {:<15} (m)", o.method.label())),
         Line::from(format!(
+            "Target       {:<15} (p)",
+            o.target_preset.short_label()
+        )),
+        Line::from(format!(
             "Tilt         {:+.2} dB/oct  (t/T)",
             o.tilt_db_per_oct
         )),

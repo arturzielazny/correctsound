@@ -104,6 +104,7 @@ fn design_improves_response_within_constraints() {
     let measured = measure_all(&config, &state, Route::Hardware);
     // Fixed settings, so this checks the fitter itself; the automatic ones are tested below.
     let options = DesignOptions {
+        target_preset: correctsound::eq::target::TargetPreset::Studio,
         tilt_db_per_oct: -0.5,
         high_limit_hz: Some(10_000.0),
         max_filters: Some(10),

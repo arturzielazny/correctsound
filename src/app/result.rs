@@ -148,6 +148,14 @@ impl App {
             }
             KeyCode::Char('m') => o.method = o.method.next(),
             KeyCode::Char('M') => o.method = o.method.prev(),
+            KeyCode::Char('p') => {
+                o.target_preset = o.target_preset.next();
+                o.tilt_db_per_oct = o.target_preset.default_tilt();
+            }
+            KeyCode::Char('P') => {
+                o.target_preset = o.target_preset.prev();
+                o.tilt_db_per_oct = o.target_preset.default_tilt();
+            }
             KeyCode::Char('t') => o.tilt_db_per_oct = (o.tilt_db_per_oct - 0.25).max(-1.5),
             KeyCode::Char('T') => o.tilt_db_per_oct = (o.tilt_db_per_oct + 0.25).min(0.0),
             KeyCode::Char('h') => {
