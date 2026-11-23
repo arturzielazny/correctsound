@@ -208,4 +208,15 @@ impl DesignInputs {
             options: &self.options,
         })
     }
+
+    pub(super) fn responses(&self) -> [&Responses; 2] {
+        [&self.snapshot.responses[0], &self.snapshot.responses[1]]
+    }
+
+    pub(super) fn first_analyses(&self) -> Option<[&SweepAnalysis; 2]> {
+        Some([
+            self.snapshot.analyses[0].first()?,
+            self.snapshot.analyses[1].first()?,
+        ])
+    }
 }

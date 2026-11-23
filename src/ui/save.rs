@@ -15,8 +15,8 @@ use crate::app::{App, BenchmarkState, InstallState, VerifyResult};
 
 pub(super) fn save(frame: &mut Frame<'_>, area: Rect, app: &App, gfx: &mut Graphics) {
     let info_rows = match &app.save.benchmark {
-        BenchmarkState::Done { results, .. } => {
-            (18 + results.len() as u16).min(area.height.saturating_sub(6))
+        BenchmarkState::Done { entries, .. } => {
+            (18 + entries.len() as u16).min(area.height.saturating_sub(6))
         }
         _ => 17,
     };
@@ -203,6 +203,12 @@ fn steps(app: &App, host: &str, lines: &mut Vec<Line<'static>>) {
                 !app.measure.running(),
             ));
         }
+        BenchmarkState::LoadingSaved => {
+            lines.push(Line::from(Span::styled(
+                "   Loading saved benchmark results…",
+                Style::default().fg(ACCENT).bold(),
+            )));
+        }
         BenchmarkState::Running { .. } => {
             if let Some((i, total, method)) = s.benchmark.current() {
                 let sweep_info = match app.measure.progress() {
@@ -220,8 +226,9 @@ fn steps(app: &App, host: &str, lines: &mut Vec<Line<'static>>) {
         }
         BenchmarkState::Done {
             raw,
-            results,
+            entries,
             summary_path,
+            ..
         } => {
             let saved_note = summary_path
                 .as_ref()
@@ -230,14 +237,15 @@ fn steps(app: &App, host: &str, lines: &mut Vec<Line<'static>>) {
             lines.push(Line::from(ok(&format!("Benchmark complete{saved_note}:"))));
             lines.push(Line::from(Span::styled(
                 format!(
-                    "  {:<15} {:>10} {:>10} {:>11} {:>10} {:>7} {:>6}",
+                    "  {:<15} {:>10} {:>10} {:>11} {:>11} {:>7} {:>6}",
                     "Method", "RMS L/R", "Bass L/R", "Peak L/R", "Decay L/R", "L-R ph", "Lat"
                 ),
                 Style::default().bold(),
             )));
-            for row in std::iter::once(raw).chain(results.iter()) {
+            for row in std::iter::once(raw).chain(entries.iter().map(|e| &e.score)) {
+                let decay = crate::eq::compare::format_decay_pair(row.bass_decay_ms);
                 lines.push(Line::from(format!(
-                    "  {:<15} {:>4.1}/{:<4.1}dB {:>4.1}/{:<4.1}dB {:>+4.1}/{:<+4.1} {:>4.0}/{:<4.0}ms {:>5.0}° {:>4.0}ms",
+                    "  {:<15} {:>4.1}/{:<4.1}dB {:>4.1}/{:<4.1}dB {:>+4.1}/{:<+4.1} {:>11} {:>5.0}° {:>4.0}ms",
                     row.label,
                     row.rms_target_db[0],
                     row.rms_target_db[1],
@@ -245,8 +253,7 @@ fn steps(app: &App, host: &str, lines: &mut Vec<Line<'static>>) {
                     row.bass_rms_db[1],
                     row.worst_peak_db[0],
                     row.worst_peak_db[1],
-                    row.bass_decay_ms[0],
-                    row.bass_decay_ms[1],
+                    decay,
                     row.lr_bass_phase_deg,
                     row.latency_ms,
                 )));

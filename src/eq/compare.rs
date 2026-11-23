@@ -99,6 +99,62 @@ pub fn loudness_match_designs(
     }
 }
 
+/// Computes the flat preamp gain (dB, ≤ 0) that makes uncorrected `measured` audio match the
+/// loudness-matched `designs` in pink-weighted 300–3000 Hz stereo in-room power, so live A/B
+/// auditioning of `Raw (no EQ)` has no volume jump.
+#[must_use]
+pub fn raw_loudness_match_preamp_db(
+    designs: &[(CorrectionMethod, Design)],
+    measured: [&Responses; 2],
+) -> f64 {
+    let Some((_, first)) = designs.first() else {
+        return 0.0;
+    };
+    let freqs = grid();
+    let shape_l = first.eq.shape_db(0, &freqs);
+    let shape_r = first.eq.shape_db(1, &freqs);
+    let (mut p_eq, mut p_raw, mut n) = (0.0, 0.0, 0usize);
+    for (i, &f) in freqs.iter().enumerate() {
+        if (300.0..=3_000.0).contains(&f) {
+            let ml = measured[0].fit.at(f);
+            let mr = measured[1].fit.at(f);
+            p_raw += db_to_power(ml) + db_to_power(mr);
+            p_eq += db_to_power(ml + shape_l[i] + first.eq.trim_db[0] + first.eq.preamp_db)
+                + db_to_power(mr + shape_r[i] + first.eq.trim_db[1] + first.eq.preamp_db);
+            n += 1;
+        }
+    }
+    if n == 0 || p_raw <= 1e-30 || p_eq <= 1e-30 {
+        return 0.0;
+    }
+    let delta = 10.0 * (p_eq / p_raw).log10();
+    ((delta.min(0.0)) * 100.0).round() / 100.0
+}
+
+/// Ranks benchmarked methods and returns `(best_overall_index, best_zero_latency_index)` into
+/// `scores`. Lower composite score wins: worst bass peak + bass RMS + L−R phase + bass decay.
+#[must_use]
+pub fn pick_winners(scores: &[MethodScore]) -> (Option<usize>, Option<usize>) {
+    let rank = |s: &MethodScore| -> f64 {
+        let peak = s.worst_peak_db[0].max(s.worst_peak_db[1]).max(0.0);
+        let bass = 0.5 * (s.bass_rms_db[0] + s.bass_rms_db[1]);
+        let decay = s.bass_decay_ms[0].max(s.bass_decay_ms[1]);
+        peak + 0.5 * bass + 0.03 * s.lr_bass_phase_deg + 0.004 * decay
+    };
+    let best_all = scores
+        .iter()
+        .enumerate()
+        .min_by(|a, b| rank(a.1).total_cmp(&rank(b.1)))
+        .map(|(i, _)| i);
+    let best_zero = scores
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.latency_ms < 1.0)
+        .min_by(|a, b| rank(a.1).total_cmp(&rank(b.1)))
+        .map(|(i, _)| i);
+    (best_all, best_zero)
+}
+
 /// Measured effectiveness metrics for one correction method (or the uncorrected room).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MethodScore {
@@ -505,5 +561,27 @@ mod tests {
         assert_eq!(format_decay_pair([400.0, 0.0]), "400ms/clean");
         assert_eq!(format_decay_pair([0.0, 400.0]), "clean/400ms");
         assert_eq!(format_decay_pair([400.0, 169.0]), "400/169ms");
+    }
+
+    #[test]
+    fn pick_winners_selects_best_overall_and_best_zero_latency() {
+        let make = |label: &str, peak: f64, bass: f64, ph: f64, lat: f64| MethodScore {
+            label: label.into(),
+            method: None,
+            rms_target_db: [2.0, 2.0],
+            bass_rms_db: [bass, bass],
+            worst_peak_db: [peak, peak],
+            pred_match_db: Some([0.8, 0.8]),
+            bass_decay_ms: [0.0, 0.0],
+            lr_bass_phase_deg: ph,
+            latency_ms: lat,
+            detail: String::new(),
+        };
+        let scores = vec![
+            make("Classic", 6.0, 4.5, 50.0, 0.0),
+            make("Min-phase FIR", 2.0, 3.0, 35.0, 0.0),
+            make("Mixed-phase FIR", 2.0, 3.0, 18.0, 42.7),
+        ];
+        assert_eq!(pick_winners(&scores), (Some(2), Some(1)));
     }
 }

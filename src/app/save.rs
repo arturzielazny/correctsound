@@ -1,21 +1,40 @@
 //! Step 5: writing the EQ files, applying them in the EQ host, and verifying through it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
 use super::keys::KeyCode;
-use super::{App, BatchKind, BenchmarkState, InstallState, Purpose, SaveState, Step, VerifyResult};
+use super::{
+    App, BatchKind, BenchmarkEntry, BenchmarkState, CompareChart, InstallState, LoadedBenchmark,
+    Purpose, SaveState, Step, VerifyResult,
+};
 use crate::analysis::Responses;
 use crate::audio::Channel;
-use crate::eq::compare::{evaluate_raw, evaluate_verified, summary_text};
+use crate::eq::compare::{
+    evaluate_raw, evaluate_verified, pick_winners, raw_loudness_match_preamp_db, summary_text,
+};
 use crate::eq::fit::Design;
 use crate::eq::{CorrectionMethod, export};
 use crate::platform::Applied;
 
 impl App {
     pub(super) fn write_outputs(&mut self) {
-        self.save = SaveState::default();
+        let same_gen = self.save.generation == self.measure.generation;
+        let preserved_benchmark = if same_gen
+            && matches!(
+                self.save.benchmark,
+                BenchmarkState::Done { .. } | BenchmarkState::LoadingSaved
+            ) {
+            std::mem::take(&mut self.save.benchmark)
+        } else {
+            BenchmarkState::Idle
+        };
+        self.save = SaveState {
+            generation: self.measure.generation,
+            benchmark: preserved_benchmark,
+            ..SaveState::default()
+        };
         let Some(design) = self.design.clone() else {
             return;
         };
@@ -307,7 +326,7 @@ impl App {
         self.save.benchmark = BenchmarkState::Running {
             queue: all,
             index: 0,
-            results: Vec::new(),
+            entries: Vec::new(),
             restore_applied,
             temp_applied: None,
         };
@@ -384,14 +403,21 @@ impl App {
         }
 
         let score = evaluate_verified(method, &design, [ml, mr], [al, ar], [vl, vr]);
+        let entry = BenchmarkEntry {
+            method,
+            score,
+            design,
+            verify: [vl.clone(), vr.clone()],
+            analyses: [al.clone(), ar.clone()],
+        };
         let done = if let BenchmarkState::Running {
             queue,
             index,
-            results,
+            entries,
             ..
         } = &mut self.save.benchmark
         {
-            results.push(score);
+            entries.push(entry);
             *index += 1;
             *index >= queue.len()
         } else {
@@ -407,7 +433,7 @@ impl App {
         let prev = std::mem::take(&mut self.save.benchmark);
         let BenchmarkState::Running {
             queue,
-            results,
+            entries,
             restore_applied,
             temp_applied,
             ..
@@ -417,7 +443,7 @@ impl App {
         };
         self.restore_after_benchmark(restore_applied.as_ref(), temp_applied.as_ref());
 
-        let raw = if let (Some(al), Some(ar), Some(ml), Some(mr)) = (
+        let (raw, raw_preamp_db) = if let (Some(al), Some(ar), Some(ml), Some(mr)) = (
             self.measure.positions[0].first(),
             self.measure.positions[1].first(),
             self.measure.responses[0].as_ref(),
@@ -428,21 +454,148 @@ impl App {
                 .map(|(_, d)| d)
                 .or(self.design.as_ref())
                 .expect("at least one design");
-            evaluate_raw(ref_design, [ml, mr], [al, ar])
+            let raw = evaluate_raw(ref_design, [ml, mr], [al, ar]);
+            let raw_preamp = raw_loudness_match_preamp_db(&queue, [ml, mr]);
+            (raw, raw_preamp)
         } else {
             return;
         };
 
-        let text = summary_text(&raw, &results);
+        let scores: Vec<_> = entries.iter().map(|e| e.score.clone()).collect();
+        let text = summary_text(&raw, &scores);
         let summary_path = self.session().ok().and_then(|s| {
             s.write("benchmark-summary.txt", &text).ok()?;
             Some(s.dir().join("benchmark-summary.txt"))
         });
-        self.save.benchmark = BenchmarkState::Done {
-            raw,
-            results,
-            summary_path,
+        self.save.benchmark = build_done_benchmark(raw, raw_preamp_db, entries, summary_path);
+    }
+
+    /// Scans `dir` for saved `verify-<method>-{left,right}-capture.wav` files when opening a
+    /// session for `review`, and analyses them in the background so the interactive Compare
+    /// screen opens with all previously measured methods ready.
+    pub(super) fn start_saved_benchmark_load(&mut self, dir: &Path) {
+        let Ok(listing) = crate::files::read_dir(dir) else {
+            return;
         };
+        let names: std::collections::HashSet<String> = listing
+            .flatten()
+            .filter_map(|e| {
+                e.path()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .collect();
+        let available: Vec<CorrectionMethod> = CorrectionMethod::ALL
+            .iter()
+            .copied()
+            .filter(|m| {
+                let slug = m.slug();
+                names.contains(&format!("verify-{slug}-left-capture.wav"))
+                    && names.contains(&format!("verify-{slug}-right-capture.wav"))
+            })
+            .collect();
+        if available.is_empty() {
+            return;
+        }
+        let Some(inputs) = self.design_inputs() else {
+            return;
+        };
+        let Some(cal) = self.cal.clone() else {
+            return;
+        };
+        let scale = self.spl_scale();
+        let sweep_dbfs = self.measure.sweep_dbfs();
+        let generation = self.measure.generation;
+        let dir = dir.to_path_buf();
+        let summary_path = names
+            .contains("benchmark-summary.txt")
+            .then(|| dir.join("benchmark-summary.txt"));
+
+        self.save.generation = generation;
+        self.save.benchmark = BenchmarkState::LoadingSaved;
+        self.saved_benchmark_job = Some(crate::background::spawn(move || {
+            let designs = inputs.design_all_loudness_matched();
+            let sweep = crate::dsp::sweep::Sweep::new(crate::dsp::sweep::SweepParams::default());
+            let decoded: Vec<_> = crate::background::map(available, |method| {
+                let slug = method.slug();
+                let load_ch = |ch: &str| -> Option<crate::dsp::sweep::SweepAnalysis> {
+                    let rec = crate::session::read_wav(
+                        &dir.join(format!("verify-{slug}-{ch}-capture.wav")),
+                    )
+                    .ok()?;
+                    crate::dsp::sweep::SweepAnalysis::analyze(
+                        &sweep,
+                        &rec,
+                        crate::dsp::sweep::IrWindow::default(),
+                    )
+                    .ok()
+                };
+                let (al, ar) = (load_ch("left")?, load_ch("right")?);
+                let vl =
+                    crate::analysis::responses(std::slice::from_ref(&al), &cal, scale, sweep_dbfs);
+                let vr =
+                    crate::analysis::responses(std::slice::from_ref(&ar), &cal, scale, sweep_dbfs);
+                Some((method, [al, ar], [vl, vr]))
+            });
+
+            let measured = inputs.responses();
+            let raw_analyses = inputs.first_analyses()?;
+            let ref_design = designs.first().map(|(_, d)| d)?;
+            let raw = evaluate_raw(ref_design, measured, raw_analyses);
+            let raw_preamp_db = raw_loudness_match_preamp_db(&designs, measured);
+
+            let mut entries = Vec::new();
+            for item in decoded.into_iter().flatten() {
+                let (method, [al, ar], [vl, vr]) = item;
+                let Some((_, design)) = designs.iter().find(|(m, _)| *m == method) else {
+                    continue;
+                };
+                let score = evaluate_verified(method, design, measured, [&al, &ar], [&vl, &vr]);
+                entries.push(BenchmarkEntry {
+                    method,
+                    score,
+                    design: design.clone(),
+                    verify: [vl, vr],
+                    analyses: [al, ar],
+                });
+            }
+            if entries.is_empty() {
+                return None;
+            }
+            Some(LoadedBenchmark {
+                generation,
+                raw,
+                raw_preamp_db,
+                entries,
+                summary_path,
+            })
+        }));
+    }
+
+    /// Collects a finished background saved-benchmark load from `open_session`.
+    pub(super) fn poll_saved_benchmark(&mut self) {
+        let finished = match &self.saved_benchmark_job {
+            Some(rx) => match rx.try_recv() {
+                Ok(payload) => Some(payload),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+            },
+            None => None,
+        };
+        let Some(loaded) = finished else { return };
+        self.saved_benchmark_job = None;
+        match loaded {
+            Some(b) if b.generation == self.measure.generation => {
+                self.save.generation = b.generation;
+                self.save.benchmark =
+                    build_done_benchmark(b.raw, b.raw_preamp_db, b.entries, b.summary_path);
+            }
+            _ => {
+                if self.save.benchmark.is_loading() {
+                    self.save.benchmark = BenchmarkState::Idle;
+                }
+            }
+        }
     }
 
     pub(super) fn abort_benchmark_if_running(&mut self) {
@@ -580,6 +733,37 @@ impl App {
     #[must_use]
     pub fn verify_responses(&self) -> &[Option<Responses>; 2] {
         &self.measure.verify
+    }
+}
+
+/// Builds [`BenchmarkState::Done`], highlighting and pre-checking the best overall method.
+fn build_done_benchmark(
+    raw: crate::eq::compare::MethodScore,
+    raw_preamp_db: f64,
+    entries: Vec<BenchmarkEntry>,
+    summary_path: Option<PathBuf>,
+) -> BenchmarkState {
+    let scores: Vec<_> = entries.iter().map(|e| e.score.clone()).collect();
+    let (best_all, _) = pick_winners(&scores);
+    let mut selected = vec![false; entries.len()];
+    let cursor = if let Some(best) = best_all {
+        selected[best] = true;
+        best + 1
+    } else if !entries.is_empty() {
+        selected[0] = true;
+        1
+    } else {
+        0
+    };
+    BenchmarkState::Done {
+        raw,
+        raw_preamp_db,
+        entries,
+        summary_path,
+        cursor,
+        selected,
+        auditioning: None,
+        chart: CompareChart::Response,
     }
 }
 

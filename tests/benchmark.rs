@@ -144,19 +144,20 @@ fn save_screen_exports_presets_and_benchmarks_all_methods() {
 
     let BenchmarkState::Done {
         raw,
-        results,
+        entries,
         summary_path,
+        ..
     } = &app.save.benchmark
     else {
         panic!("expected finished benchmark");
     };
-    assert_eq!(results.len(), CorrectionMethod::ALL.len());
-    for r in results {
+    assert_eq!(entries.len(), CorrectionMethod::ALL.len());
+    for e in entries {
         assert!(
-            r.rms_target_db[0] < raw.rms_target_db[0],
+            e.score.rms_target_db[0] < raw.rms_target_db[0],
             "{}: L RMS {:.2} did not improve over raw {:.2}",
-            r.label,
-            r.rms_target_db[0],
+            e.score.label,
+            e.score.rms_target_db[0],
             raw.rms_target_db[0]
         );
     }
@@ -171,6 +172,30 @@ fn save_screen_exports_presets_and_benchmarks_all_methods() {
     }
     let screen = render(&app);
     assert!(screen.contains("Benchmark complete"), "{screen}");
+
+    // Reviewing that saved session must automatically reload all saved benchmark captures so
+    // the user can inspect and compare them without re-measuring.
+    let session_dir = app.session_dir().expect("session dir");
+    let mut reviewed = App::new(Options {
+        simulate: true,
+        review: Some(session_dir),
+        ..Options::default()
+    });
+    tick_until(
+        &mut reviewed,
+        "saved benchmark reload on review",
+        Duration::from_secs(20),
+        |a| a.save.benchmark.is_done(),
+    );
+    press(&mut reviewed, KeyCode::Enter);
+    assert_eq!(reviewed.step, Step::Save);
+    let BenchmarkState::Done {
+        entries: reloaded, ..
+    } = &reviewed.save.benchmark
+    else {
+        panic!("expected reloaded benchmark preserved on entering Save");
+    };
+    assert_eq!(reloaded.len(), CorrectionMethod::ALL.len());
 
     // Installing a preset, starting a benchmark, and aborting mid-run with `s` must restore
     // the installed preset rather than leaving a temporary benchmark preset loaded.

@@ -154,15 +154,37 @@ pub enum InstallState {
     RolledBack(String),
 }
 
+/// Which chart is shown below the benchmark leaderboard on the Save/Compare screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompareChart {
+    #[default]
+    Response,
+    Decay,
+}
+
+/// One measured correction method in a completed benchmark (live or reloaded on `review`).
+#[derive(Debug, Clone)]
+pub struct BenchmarkEntry {
+    pub method: crate::eq::CorrectionMethod,
+    pub score: crate::eq::compare::MethodScore,
+    pub design: Design,
+    /// Calibrated verification responses (`[left, right]`) measured through the EQ host.
+    pub verify: [crate::analysis::Responses; 2],
+    /// Full verification sweep analyses (`[left, right]`), carrying post-EQ bass waterfalls.
+    pub analyses: [crate::dsp::sweep::SweepAnalysis; 2],
+}
+
 /// Progress of a multi-method live verification benchmark on the Save screen.
 #[derive(Debug, Clone, Default)]
 pub enum BenchmarkState {
     #[default]
     Idle,
+    /// Analysing saved `verify-<method>-*-capture.wav` recordings in the background on `review`.
+    LoadingSaved,
     Running {
         queue: Vec<(crate::eq::CorrectionMethod, Design)>,
         index: usize,
-        results: Vec<crate::eq::compare::MethodScore>,
+        entries: Vec<BenchmarkEntry>,
         /// Preset installed before the benchmark started (if any), to reload when finished.
         restore_applied: Option<Applied>,
         /// Handle returned by the temporary load, used for rollback when no preset was installed.
@@ -170,8 +192,18 @@ pub enum BenchmarkState {
     },
     Done {
         raw: crate::eq::compare::MethodScore,
-        results: Vec<crate::eq::compare::MethodScore>,
+        /// Flat preamp (dB) that loudness-matches Raw (no EQ) to the benchmark presets.
+        raw_preamp_db: f64,
+        entries: Vec<BenchmarkEntry>,
         summary_path: Option<PathBuf>,
+        /// Highlighted leaderboard row: `0` = Raw (no EQ), `1..=entries.len()` = `entries[cursor - 1]`.
+        cursor: usize,
+        /// Checked presets to install (`selected[i]` corresponds to `entries[i]`).
+        selected: Vec<bool>,
+        /// Currently auditioned row in the EQ host (`l` key), if any (`0` = Raw, `1..` = method).
+        auditioning: Option<usize>,
+        /// Active chart below the leaderboard (`d` toggles Response ↔ Decay).
+        chart: CompareChart,
     },
 }
 
@@ -182,6 +214,18 @@ impl BenchmarkState {
         matches!(self, Self::Running { .. })
     }
 
+    /// True while saved benchmark captures are being loaded in the background.
+    #[must_use]
+    pub fn is_loading(&self) -> bool {
+        matches!(self, Self::LoadingSaved)
+    }
+
+    /// True when completed benchmark results are available for interactive comparison.
+    #[must_use]
+    pub fn is_done(&self) -> bool {
+        matches!(self, Self::Done { .. })
+    }
+
     /// Currently active `(index_1_based, total, method)` when running.
     #[must_use]
     pub fn current(&self) -> Option<(usize, usize, crate::eq::CorrectionMethod)> {
@@ -189,6 +233,17 @@ impl BenchmarkState {
             Self::Running { queue, index, .. } => queue
                 .get(*index)
                 .map(|(m, _)| (*index + 1, queue.len(), *m)),
+            _ => None,
+        }
+    }
+
+    /// Highlighted benchmark entry when [`Self::Done`] and cursor is on a method row (`>= 1`).
+    #[must_use]
+    pub fn highlighted_entry(&self) -> Option<&BenchmarkEntry> {
+        match self {
+            Self::Done {
+                entries, cursor, ..
+            } if *cursor >= 1 => entries.get(*cursor - 1),
             _ => None,
         }
     }
@@ -203,12 +258,27 @@ pub(super) enum BatchKind {
 
 type BatchDesignJob = Receiver<(u64, Vec<(crate::eq::CorrectionMethod, Design)>)>;
 
+/// Completed background reload of saved benchmark captures from a reviewed session.
+pub(super) struct LoadedBenchmark {
+    pub generation: u64,
+    pub raw: crate::eq::compare::MethodScore,
+    pub raw_preamp_db: f64,
+    pub entries: Vec<BenchmarkEntry>,
+    pub summary_path: Option<PathBuf>,
+}
+
 /// Save & apply progress.
 #[derive(Debug, Clone, Default)]
 pub struct SaveState {
+    /// Measurement generation these outputs and benchmark results belong to.
+    pub generation: u64,
     pub written: Vec<PathBuf>,
     pub error: Option<String>,
     pub install: InstallState,
+    /// Additional named presets installed alongside the primary autoload preset.
+    pub extra_installed: Vec<String>,
+    /// Temporary EQ host handle opened by live auditioning (`l`), restored if not installed.
+    pub audition_applied: Option<Applied>,
     /// Names of loudness-matched comparison presets exported into the EQ host (`p`).
     pub exported_presets: Vec<String>,
     /// Multi-method live verification benchmark state (`b`).
@@ -326,6 +396,8 @@ pub struct App {
     /// All correction methods being designed in the background for `p` (preset export) or `b`
     /// (benchmark), tagged with the measurement generation.
     batch_job: Option<(BatchKind, BatchDesignJob)>,
+    /// Saved benchmark captures being analysed in the background when opening a reviewed session.
+    saved_benchmark_job: Option<Receiver<Option<LoadedBenchmark>>>,
     /// Designs worked out so far (in the background or not).
     pub designs_run: usize,
     /// The room guessed in the background: the measurement generation and the guesses.
@@ -472,6 +544,7 @@ impl App {
             design_snapshot: None,
             design_job: None,
             batch_job: None,
+            saved_benchmark_job: None,
             designs_run: 0,
             room_job: None,
             room_stale: false,
@@ -578,6 +651,7 @@ impl App {
         self.step = Step::Result;
         self.redesign();
         self.start_room_guess();
+        self.start_saved_benchmark_load(dir);
         Ok(())
     }
 
@@ -842,6 +916,7 @@ impl App {
         self.poll_eq_bypass();
         self.poll_design();
         self.poll_batch_design();
+        self.poll_saved_benchmark();
         self.collect_room_guess(false);
         self.settle_room();
         match self.step {
@@ -906,7 +981,10 @@ impl App {
     /// answering keys meanwhile.
     #[must_use]
     pub fn working(&self) -> bool {
-        self.designing() || self.batch_designing() || self.room_job.is_some()
+        self.designing()
+            || self.batch_designing()
+            || self.saved_benchmark_job.is_some()
+            || self.room_job.is_some()
     }
 
     /// The simulator's state, when simulating: tests plug the mic in, add outputs or move
