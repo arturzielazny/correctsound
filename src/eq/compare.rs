@@ -256,6 +256,19 @@ pub fn evaluate_verified(
     }
 }
 
+/// Formats a `[left, right]` worst bass-ringing fade time pair, rendering `0 ms` (no ringing
+/// mode above threshold) cleanly as `clean` instead of `0ms`.
+#[must_use]
+pub fn format_decay_pair(decay_ms: [f64; 2]) -> String {
+    let clean = |ms: f64| ms <= 0.5;
+    match (clean(decay_ms[0]), clean(decay_ms[1])) {
+        (true, true) => "clean".to_owned(),
+        (true, false) => format!("clean/{:.0}ms", decay_ms[1]),
+        (false, true) => format!("{:.0}ms/clean", decay_ms[0]),
+        (false, false) => format!("{:.0}/{:.0}ms", decay_ms[0], decay_ms[1]),
+    }
+}
+
 /// Formats a plain-text / Markdown comparison summary table for `benchmark-summary.txt`.
 #[must_use]
 pub fn summary_text(raw: &MethodScore, scores: &[MethodScore]) -> String {
@@ -273,9 +286,10 @@ pub fn summary_text(raw: &MethodScore, scores: &[MethodScore]) -> String {
             Some([l, r]) => format!("{l:4.1}/{r:4.1}"),
             None => "   —     ".to_owned(),
         };
+        let decay = format_decay_pair(row.bass_decay_ms);
         let _ = writeln!(
             s,
-            "{:<16} | {:>4.1}/{:<4.1}dB | {:>4.1}/{:<4.1}dB | {:>+4.1}/{:<+4.1} | {:>9} | {:>4.0}/{:<4.0}ms | {:>5.0}°  | {:>5.1}ms | {}",
+            "{:<16} | {:>4.1}/{:<4.1}dB | {:>4.1}/{:<4.1}dB | {:>+4.1}/{:<+4.1} | {:>9} | {:>11} | {:>5.0}°  | {:>5.1}ms | {}",
             row.label,
             row.rms_target_db[0],
             row.rms_target_db[1],
@@ -284,8 +298,7 @@ pub fn summary_text(raw: &MethodScore, scores: &[MethodScore]) -> String {
             row.worst_peak_db[0],
             row.worst_peak_db[1],
             pred,
-            row.bass_decay_ms[0],
-            row.bass_decay_ms[1],
+            decay,
             row.lr_bass_phase_deg,
             row.latency_ms,
             row.detail,
@@ -484,5 +497,13 @@ mod tests {
             spread < 0.05,
             "loudness spread across methods was {spread:.3} dB: {mids:?}"
         );
+    }
+
+    #[test]
+    fn format_decay_pair_replaces_zero_with_clean() {
+        assert_eq!(format_decay_pair([0.0, 0.0]), "clean");
+        assert_eq!(format_decay_pair([400.0, 0.0]), "400ms/clean");
+        assert_eq!(format_decay_pair([0.0, 400.0]), "clean/400ms");
+        assert_eq!(format_decay_pair([400.0, 169.0]), "400/169ms");
     }
 }

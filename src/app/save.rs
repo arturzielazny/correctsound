@@ -540,8 +540,12 @@ impl App {
                 continue;
             };
             let ch = &design.channels[c];
-            let expected =
-                expected_at_first_position(&ch.predicted, self.measure.responses[c].as_ref());
+            let expected = expected_at_first_position(
+                c,
+                &design.eq,
+                &ch.predicted,
+                self.measure.responses[c].as_ref(),
+            );
             let diffs: Vec<(f64, f64)> = ch
                 .predicted
                 .freqs
@@ -579,27 +583,80 @@ impl App {
     }
 }
 
-/// What verification should measure, dB per frequency of `predicted`: with several mic
-/// positions, the first position's own response with the EQ's effect added (the screen asks
-/// for the mic back there), since the prediction itself is their average and one spot
-/// differs from it by the room; with one position, the prediction.
+/// What verification should measure, dB per frequency of `predicted`: the first mic
+/// position's own 500 ms response plus the EQ's actual magnitude shape and channel trim.
+/// Computing directly from `eq.shape_db` keeps verification apples-to-apples for methods
+/// whose `predicted` curve is based on FDW direct sound above 350 Hz (Two-Regime PEQ and
+/// FIR) rather than the 500 ms room curve.
 fn expected_at_first_position(
+    channel: usize,
+    eq: &crate::eq::EqSet,
     predicted: &crate::dsp::spectrum::Response,
     measured: Option<&crate::analysis::Responses>,
 ) -> Vec<f64> {
-    let first = measured.and_then(|r| r.positions.first().map(|p| (p, &r.fit)));
+    let first = measured.map(|r| r.positions.first().unwrap_or(&r.fit));
     match first {
-        Some((first, average))
-            if first.freqs == predicted.freqs && average.freqs == predicted.freqs =>
-        {
-            predicted
+        Some(first) if first.freqs == predicted.freqs => {
+            let eq_shape = eq.shape_db(channel, &first.freqs);
+            first
                 .db
                 .iter()
-                .zip(&average.db)
-                .zip(&first.db)
-                .map(|((p, a), f)| f + (p - a))
+                .zip(&eq_shape)
+                .map(|(m, e)| m + e + eq.trim_db[channel])
                 .collect()
         }
         _ => predicted.db.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsp::spectrum::Response;
+    use crate::eq::{EqSet, Filter};
+
+    #[test]
+    fn expected_at_first_position_uses_eq_shape_not_fdw_vs_fit_difference() {
+        let freqs = vec![100.0, 729.0, 2000.0];
+        let pos1 = Response {
+            freqs: freqs.clone(),
+            db: vec![80.0, 78.0, 75.0],
+        };
+        let avg_500ms = Response {
+            freqs: freqs.clone(),
+            db: vec![79.0, 77.0, 74.0],
+        };
+        // Simulate an FDW-based predicted curve that sits 6.5 dB lower at 729 Hz than 500 ms fit.
+        let predicted_fdw = Response {
+            freqs: freqs.clone(),
+            db: vec![79.0, 70.5, 74.0],
+        };
+        let measured = Responses {
+            fit: avg_500ms.clone(),
+            display: avg_500ms.clone(),
+            two_regime: predicted_fdw.clone(),
+            positions: vec![pos1.clone()],
+            positions_display: vec![pos1.clone()],
+            positions_two_regime: vec![predicted_fdw.clone()],
+        };
+        let eq = EqSet {
+            preamp_db: -2.0,
+            trim_db: [-0.5, 0.0],
+            channels: [vec![Filter::peaking(100.0, -6.0, 4.0)], Vec::new()],
+            fir: None,
+        };
+
+        let expected = expected_at_first_position(0, &eq, &predicted_fdw, Some(&measured));
+        let eq_shape = eq.shape_db(0, &freqs);
+        for i in 0..freqs.len() {
+            let want = pos1.db[i] + eq_shape[i] + eq.trim_db[0];
+            assert!(
+                (expected[i] - want).abs() < 1e-9,
+                "bin {i} ({} Hz): got {}, want {}",
+                freqs[i],
+                expected[i],
+                want
+            );
+        }
     }
 }
