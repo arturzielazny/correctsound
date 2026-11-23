@@ -311,6 +311,7 @@ impl App {
             restore_applied,
             temp_applied: None,
         };
+        self.measure.verify = [None, None];
         self.save.error = None;
         self.run_next_benchmark_method();
     }
@@ -348,7 +349,8 @@ impl App {
         if let Some(state) = self.sim_state() {
             state.lock().expect("sim state lock poisoned").mic_position = 0;
         }
-        self.measure.verify = [None, None];
+        // Keep `self.measure.verify` visible on both charts until each channel's new sweep
+        // overwrites it; only clear `verify_analyses` so stale analyses can never be scored.
         self.measure.verify_analyses = [None, None];
         self.start_sweeps(Purpose::Verify);
         if !self.measure.running() {

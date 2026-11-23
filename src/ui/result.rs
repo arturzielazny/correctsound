@@ -222,7 +222,13 @@ fn channel_block(design: &Design, c: usize, named: bool, gfx: &Graphics) -> Vec<
 
 /// Measured / target / predicted (and optionally verified) curves at display smoothing.
 pub(super) fn channel_curves(app: &App, c: usize, with_verify: bool) -> Vec<Curve> {
-    let (Some(design), Some(r)) = (&app.design, &app.measure.responses[c]) else {
+    let active_design = match &app.save.benchmark {
+        crate::app::BenchmarkState::Running { queue, index, .. } if with_verify => {
+            queue.get(*index).map(|(_, d)| d).or(app.design.as_ref())
+        }
+        _ => app.design.as_ref(),
+    };
+    let (Some(design), Some(r)) = (active_design, &app.measure.responses[c]) else {
         return Vec::new();
     };
     let display = &r.display;
