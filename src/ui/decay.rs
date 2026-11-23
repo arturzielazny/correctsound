@@ -99,12 +99,11 @@ pub(super) fn decay(frame: &mut Frame<'_>, area: Rect, app: &App, gfx: &mut Grap
     };
     let [chart, side] =
         Layout::horizontal([Constraint::Min(40), Constraint::Length(40)]).areas(area);
-    // Both speakers against the louder one's start, so Tab keeps the scale.
+    // Both speakers against the louder one's start for the active view, so Tab keeps the scale.
     let top = (0..2)
-        .filter_map(|ch| app.waterfall(ch))
-        .map(|w| w.peak())
-        .fold(0.0, f64::max)
-        .max(w.peak());
+        .filter_map(|ch| app.active_waterfall(ch))
+        .map(|(_, w)| w.peak())
+        .fold(0.0, f64::max);
     let slices: Vec<Vec<f64>> = (0..w.power.len())
         .map(|k| w.slice_db_from(k, top).db)
         .collect();

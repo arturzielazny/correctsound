@@ -632,7 +632,7 @@ pub fn insights(inp: &Inputs<'_>) -> Vec<Section> {
     let mut unusual = Vec::new();
     let strong: Vec<&(Feature, &str)> = resonances.iter().filter(|(f, _)| f.db >= 8.0).collect();
     if !strong.is_empty() {
-        // Whether a cut sits on it, in the channel(s) it shows in.
+        // Whether a cut sits on it (parametric band or FIR notch), in the channel(s) it shows in.
         let cut = |f: &Feature, ch: &str| {
             let channels: &[usize] = match ch {
                 "left" => &[0],
@@ -644,6 +644,7 @@ pub fn insights(inp: &Inputs<'_>) -> Vec<Section> {
                     .filters
                     .iter()
                     .any(|g| g.gain < 0.0 && (g.freq / f.hz).log2().abs() < 1.0 / 6.0)
+                    || inp.design.eq.shape_db(c, &[f.hz])[0] <= -1.5
             })
         };
         let list: Vec<String> = strong
@@ -759,5 +760,70 @@ mod tests {
             dips.iter().all(|&(c, _)| c <= 8000.0),
             "dip centre must not drift past 8 kHz: {dips:?}"
         );
+    }
+
+    #[test]
+    fn fir_cuts_on_strong_resonances_are_reported_as_cut() {
+        use crate::audio::sim::{SimBackend, SimConfig, SimState};
+        use crate::audio::{Channel, Program, Route, Source};
+        use crate::dsp::level::SplScale;
+        use crate::dsp::sweep::{IrWindow, Sweep, SweepParams};
+        use crate::eq::{CorrectionMethod, DesignContext, target::DesignOptions};
+        use std::sync::{Arc, Mutex};
+
+        let config = SimConfig::living_room();
+        let state = Arc::new(Mutex::new(SimState::default()));
+        let backend = SimBackend::new(config.clone(), state);
+        let sweep = Sweep::new(SweepParams::default());
+        let sig: Arc<[f32]> = sweep.samples_f32().into();
+        let run = |ch| {
+            let rec = backend.render_offline(
+                Source::new(
+                    Program::Once {
+                        signal: Arc::clone(&sig),
+                        pre: 24_000,
+                        post: 72_000,
+                    },
+                    ch,
+                ),
+                Route::Hardware,
+            );
+            SweepAnalysis::analyze(&sweep, &rec, IrWindow::default()).expect("sweep")
+        };
+        let a = [vec![run(Channel::Left)], vec![run(Channel::Right)]];
+        let cal = config.calibration();
+        let scale = SplScale::from_sens_factor(config.sens_factor);
+        let r = [
+            crate::analysis::responses(&a[0], &cal, scale, sweep.params().peak_dbfs),
+            crate::analysis::responses(&a[1], &cal, scale, sweep.params().peak_dbfs),
+        ];
+        let opts = DesignOptions {
+            method: CorrectionMethod::MinPhaseFir,
+            ..DesignOptions::default()
+        };
+        let design = crate::eq::design_with_context(&DesignContext {
+            responses: [&r[0], &r[1]],
+            analyses: [&a[0], &a[1]],
+            options: &opts,
+        });
+        let secs = insights(&Inputs {
+            responses: [&r[0], &r[1]],
+            analyses: [&a[0], &a[1]],
+            design: &design,
+            ambient_spl: None,
+            level_spl: None,
+            needed_spl: None,
+            bass_noise_spl: None,
+        });
+        let booming = secs
+            .iter()
+            .flat_map(|s| s.lines.iter())
+            .find(|l| l.starts_with("Booming notes"));
+        if let Some(line) = booming {
+            assert!(
+                line.contains("cut by the EQ"),
+                "expected FIR design to mark booming notes as cut: {line}"
+            );
+        }
     }
 }

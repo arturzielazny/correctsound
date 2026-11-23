@@ -255,8 +255,14 @@ fn step_hints(app: &App) -> &'static str {
             "Tab ch   m method   t/T tilt   h high limit   f/F filters   b compare all   Enter save   Esc back"
         }
         Step::Save if app.measure.running() || app.batch_designing() => "s stop",
+        Step::Save if app.save.benchmark.is_done() && app.save.applied().is_some() => {
+            "↑/↓ inspect   Space pick   d curve/decay   l listen   a install   Tab ch   u roll back   Enter/q done"
+        }
+        Step::Save if app.save.benchmark.is_done() && app.save.audition_applied.is_some() => {
+            "↑/↓ inspect   Space pick   d curve/decay   l listen   a install   Tab ch   u stop   Enter/q done"
+        }
         Step::Save if app.save.benchmark.is_done() => {
-            "↑/↓ inspect   Space pick   d curve/decay   l listen   a install   Tab ch   u undo   Enter/q done"
+            "↑/↓ inspect   Space pick   d curve/decay   l listen   a install   Tab ch   Enter/q done"
         }
         Step::Save if app.save.applied().is_some() => {
             "v verify   b benchmark   p presets   u roll back   Tab ch   Enter/q keep   Esc back"

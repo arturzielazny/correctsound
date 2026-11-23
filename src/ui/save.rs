@@ -231,22 +231,17 @@ fn compare(frame: &mut Frame<'_>, area: Rect, app: &App, gfx: &mut Graphics) {
             }
         }
         CompareChart::Decay => {
-            // Anchor waterfall scale to the raw room's peak so EQ damping visibly drops ridges.
-            let top = (0..2)
-                .filter_map(|c| {
-                    app.measure.positions[c]
-                        .first()
-                        .map(|a| a.waterfall.peak())
-                        .or_else(|| active_entry.map(|e| e.analyses[c].waterfall.peak()))
-                })
-                .fold(0.0, f64::max);
-            for (&c, &col) in shown.iter().zip(columns.iter()) {
-                let ch_name = if c == 0 { "Left" } else { "Right" };
-                let wf = match active_entry {
+            // Normalise to the currently inspected method's own L/R peak so post-EQ
+            // waterfalls fill the 0..-35 dB scale cleanly rather than sitting at the floor.
+            let wfs: [Option<&crate::dsp::decay::Waterfall>; 2] =
+                [0, 1].map(|c| match active_entry {
                     Some(e) => Some(&e.analyses[c].waterfall),
                     None => app.measure.positions[c].first().map(|a| &a.waterfall),
-                };
-                if let Some(w) = wf {
+                });
+            let top = wfs.iter().flatten().map(|w| w.peak()).fold(0.0, f64::max);
+            for (&c, &col) in shown.iter().zip(columns.iter()) {
+                let ch_name = if c == 0 { "Left" } else { "Right" };
+                if let Some(w) = wfs[c] {
                     let slices: Vec<Vec<f64>> = (0..w.power.len())
                         .map(|k| w.slice_db_from(k, top).db)
                         .collect();
@@ -423,7 +418,7 @@ fn compare_status_line(
             .as_deref()
             .map_or(String::new(), |r| format!(" · autoload for {r}"));
         return Line::from(ok(&format!(
-            "Installed \"{}\"{extra} in {host}{auto} — Enter keeps, u rolls back",
+            "Installed \"{}\"{extra} in {host}{auto} — Enter keeps, u roll back",
             a.preset_name
         )));
     }
@@ -435,7 +430,7 @@ fn compare_status_line(
         };
         return Line::from(Span::styled(
             format!(
-                "  ♪ Listening live to {who} in {host} (loudness-matched) — ↑/↓+l switch, a installs picked, u stops"
+                "  ♪ Listening live to {who} in {host} (loudness-matched) — ↑/↓+l switch, a install, u stop"
             ),
             Style::default().fg(Color::Yellow).bold(),
         ));
