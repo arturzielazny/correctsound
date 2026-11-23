@@ -31,8 +31,8 @@ pub enum CorrectionMethod {
     /// Minimum-phase 16,384-tap FIR built from the two-regime ideal target (~0 ms latency,
     /// zero pre-ringing, 2.9 Hz bass resolution for active modal damping).
     MinPhaseFir,
-    /// Mixed-phase 32,768-tap FIR: same magnitude as [`Self::MinPhaseFir`] plus speaker
-    /// crossover linearisation and coherence-weighted 45–260 Hz L/R phase alignment (~85 ms).
+    /// Mixed-phase 16,384-tap FIR: same magnitude as [`Self::MinPhaseFir`] plus speaker
+    /// crossover linearisation and coherence-weighted 45–260 Hz L/R phase alignment (~43 ms).
     MixedPhaseFir,
 }
 
@@ -85,7 +85,7 @@ impl CorrectionMethod {
                 "16,384-tap minimum-phase FIR (0 ms latency, zero pre-ringing, modal damping)."
             }
             Self::MixedPhaseFir => {
-                "32,768-tap mixed-phase FIR (+ crossover & 45–260 Hz L/R phase alignment, ~85 ms)."
+                "16,384-tap mixed-phase FIR (+ crossover & 45–260 Hz L/R phase alignment, ~43 ms)."
             }
         }
     }

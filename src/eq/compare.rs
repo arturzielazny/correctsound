@@ -120,7 +120,7 @@ pub struct MethodScore {
     pub lr_bass_phase_deg: f64,
     /// Processing latency in milliseconds.
     pub latency_ms: f64,
-    /// Concise filter/kernel summary (e.g. `"14/13 bands"` or `"32768 taps"`).
+    /// Concise filter/kernel summary (e.g. `"14/13 bands"` or `"16384 taps"`).
     pub detail: String,
 }
 

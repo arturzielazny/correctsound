@@ -437,7 +437,7 @@ fn all_correction_methods_work_with_multiple_mic_positions_in_living_room() {
             }
             CorrectionMethod::MixedPhaseFir => {
                 assert!(d.eq.is_fir());
-                assert!(d.eq.latency_ms() > 80.0);
+                assert!(d.eq.latency_ms() > 40.0);
             }
         }
     }
