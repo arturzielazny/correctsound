@@ -1,11 +1,16 @@
 //! Minimum-phase and FDW mixed-phase FIR correction renderers built from [`IdealTarget`].
 //!
 //! Both renderers realise the exact same safe magnitude target `G_ideal(f)`:
-//! - [`design_min_phase`] produces a causal 32,768-tap minimum-phase kernel (~0 ms latency,
-//!   zero pre-ringing, 1.46 Hz bass resolution for active modal damping).
+//! - [`design_min_phase`] produces a causal 16,384-tap minimum-phase kernel (~0 ms latency,
+//!   zero pre-ringing, 2.93 Hz bass resolution for active modal damping). Using 16,384 taps
+//!   (341 ms, within 0.02 dB RMS of 32,768 taps) also keeps the kernel inside a single uniform
+//!   `zita-convolver` partition level at PipeWire's default 1024-sample quantum, avoiding
+//!   EasyEffects 8.3.0's `Convproc::start_process(0, SCHED_FIFO)` inter-level shift bug.
 //! - [`design_mixed_phase`] adds smooth speaker-crossover phase linearisation (from the 4 ms
 //!   anechoic-ish window, when a 4th-order ~360° rotation is detected) and coherence-weighted
-//!   45–260 Hz L/R bass phase alignment, centred at a 4,096-sample (85.3 ms) causal pre-delay.
+//!   45–260 Hz L/R bass phase alignment, centred at a 4,096-sample (85.3 ms) causal pre-delay
+//!   in a 32,768-tap kernel (all taps sit above `zita-convolver`'s first partition boundary so
+//!   multi-level scheduling stays sample-exact across quantums 64–1024).
 
 use std::f64::consts::{PI, TAU};
 
@@ -20,7 +25,10 @@ use crate::dsp::phase::{min_phase_rad, wrap_pi};
 use crate::dsp::spectrum::{Response, interpolate_log};
 use crate::dsp::{SAMPLE_RATE, db_to_amplitude};
 
-/// Output FIR kernel length in samples (`32768 / 48000 ≈ 682.7 ms`, 1.46 Hz resolution).
+/// Output FIR kernel length for minimum-phase FIR (`16384 / 48000 ≈ 341.3 ms`, 2.93 Hz
+/// resolution; fits in a single `zita-convolver` level at PipeWire's default 1024 quantum).
+pub const MIN_PHASE_FIR_TAPS: usize = 1 << 14;
+/// Output FIR kernel length for mixed-phase FIR (`32768 / 48000 ≈ 682.7 ms`, 1.46 Hz resolution).
 pub const FIR_TAPS: usize = 1 << 15;
 /// Synthesis FFT length (2× [`FIR_TAPS`] to prevent time-domain aliasing).
 const SYNTH_FFT_LEN: usize = 1 << 16;
@@ -37,7 +45,7 @@ pub fn design_min_phase(ctx: &DesignContext<'_>) -> Design {
     let kernels: [Vec<f32>; 2] = [0, 1].map(|c| {
         let mag = linear_magnitude_grid(&ideal.freqs, &ideal.gain_db[c], bin_hz, bins);
         let phi_min = min_phase_rad(&mag);
-        synthesise_ir(&mag, &phi_min, FIR_TAPS, false)
+        synthesise_ir(&mag, &phi_min, MIN_PHASE_FIR_TAPS, false)
     });
 
     finish_fir_design(ctx, &ideal, kernels, 0)
@@ -412,7 +420,7 @@ mod tests {
         let bins = SYNTH_FFT_LEN / 2 + 1;
         let mag = linear_magnitude_grid(&freqs, &gain_db, bin_hz, bins);
         let phi = min_phase_rad(&mag);
-        let ir = synthesise_ir(&mag, &phi, FIR_TAPS, false);
+        let ir = synthesise_ir(&mag, &phi, MIN_PHASE_FIR_TAPS, false);
         let peak_idx = ir
             .iter()
             .enumerate()

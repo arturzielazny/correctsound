@@ -28,8 +28,8 @@ pub enum CorrectionMethod {
     /// Two-regime parametric EQ: 1.05 s bass + FDW direct sound, excess-phase cancellation
     /// mask, shared L+R treble shelf/bells, joint LM fit, and optional bass all-pass alignment.
     TwoRegimePeq,
-    /// Minimum-phase 32,768-tap FIR built from the two-regime ideal target (~0 ms latency,
-    /// zero pre-ringing, 1.5 Hz bass resolution for active modal damping).
+    /// Minimum-phase 16,384-tap FIR built from the two-regime ideal target (~0 ms latency,
+    /// zero pre-ringing, 2.9 Hz bass resolution for active modal damping).
     MinPhaseFir,
     /// Mixed-phase 32,768-tap FIR: same magnitude as [`Self::MinPhaseFir`] plus speaker
     /// crossover linearisation and coherence-weighted 45–260 Hz L/R phase alignment (~85 ms).
@@ -82,7 +82,7 @@ impl CorrectionMethod {
                 "1.05 s bass + FDW direct sound, shared treble shelf, min-phase dip mask & bass all-pass."
             }
             Self::MinPhaseFir => {
-                "32,768-tap minimum-phase FIR (0 ms latency, zero pre-ringing, high-res modal damping)."
+                "16,384-tap minimum-phase FIR (0 ms latency, zero pre-ringing, modal damping)."
             }
             Self::MixedPhaseFir => {
                 "32,768-tap mixed-phase FIR (+ crossover & 45–260 Hz L/R phase alignment, ~85 ms)."
