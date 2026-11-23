@@ -70,7 +70,7 @@ pub fn responses(
         }
         r
     };
-    let finish_two_regime = |long_p: &[f64], fdw_p: &[f64]| {
+    let finish_two_regime = |fit_r: &Response, long_p: &[f64], fdw_p: &[f64]| {
         let long_r = finish(long_p, DISPLAY_SMOOTHING);
         let freqs = grid();
         // Apply calibration and gentle variable smoothing to FDW direct-sound power.
@@ -79,12 +79,27 @@ pub fn responses(
             .zip(&freqs)
             .map(|(d, &f)| scale.spl(d + sweep_dbfs) - cal.db_at(f))
             .collect();
-        let fdw_smooth_db = smooth_grid_variable(&freqs, &fdw_cal_db);
+        let mut fdw_smooth_db = smooth_grid_variable(&freqs, &fdw_cal_db);
+        // Align FDW's broadband midrange level (300–3000 Hz) to the 500 ms room curve so
+        // windowing out late reflections above 350 Hz preserves the direct-sound shape without
+        // introducing an artificial level drop relative to the 1.05 s bass window (or shifting
+        // the target curve below Classic/Tight PEQ).
+        let fdw_resp = Response {
+            freqs: freqs.clone(),
+            db: fdw_smooth_db.clone(),
+        };
+        let shift_db = fit_r.mean_between(300.0, 3_000.0) - fdw_resp.mean_between(300.0, 3_000.0);
+        if shift_db.is_finite() {
+            for d in &mut fdw_smooth_db {
+                *d += shift_db;
+            }
+        }
         Response {
             db: blend_two_regime_power(&long_r.db, &fdw_smooth_db, &freqs),
             freqs,
         }
     };
+    let fit = finish(&power, Smoothing::Variable);
     let each = |smoothing: Smoothing| {
         if positions.len() > 1 {
             positions
@@ -95,19 +110,22 @@ pub fn responses(
             Vec::new()
         }
     };
+    let pos_fit = each(Smoothing::Variable);
     let positions_two_regime = if positions.len() > 1 {
-        positions
+        pos_fit
             .iter()
-            .map(|a| finish_two_regime(&a.long_power, &a.phase.fdw_power))
+            .zip(positions)
+            .map(|(fp, a)| finish_two_regime(fp, &a.long_power, &a.phase.fdw_power))
             .collect()
     } else {
         Vec::new()
     };
+    let two_regime = finish_two_regime(&fit, &long_power, &fdw_power);
     Responses {
         display: finish(&power, DISPLAY_SMOOTHING),
-        fit: finish(&power, Smoothing::Variable),
-        two_regime: finish_two_regime(&long_power, &fdw_power),
-        positions: each(Smoothing::Variable),
+        fit,
+        two_regime,
+        positions: pos_fit,
         positions_two_regime,
         positions_display: each(DISPLAY_SMOOTHING),
     }
@@ -149,4 +167,46 @@ fn smooth_grid_variable(freqs: &[f64], db: &[f64]) -> Vec<f64> {
             crate::dsp::power_to_db(avg)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::sim::{SimBackend, SimConfig, SimState};
+    use crate::audio::{Channel, Program, Route, Source};
+    use crate::dsp::sweep::{IrWindow, Sweep, SweepParams};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn two_regime_matches_room_midrange_level_in_reverberant_room() {
+        let config = SimConfig::living_room();
+        let state = Arc::new(Mutex::new(SimState::default()));
+        let backend = SimBackend::new(config.clone(), state);
+        let sweep = Sweep::new(SweepParams::default());
+        let sig: Arc<[f32]> = sweep.samples_f32().into();
+        let rec = backend.render_offline(
+            Source::new(
+                Program::Once {
+                    signal: sig,
+                    pre: 24_000,
+                    post: 72_000,
+                },
+                Channel::Left,
+            ),
+            Route::Hardware,
+        );
+        let a = SweepAnalysis::analyze(&sweep, &rec, IrWindow::default()).expect("sweep");
+        let r = responses(
+            &[a],
+            &config.calibration(),
+            SplScale::from_sens_factor(config.sens_factor),
+            sweep.params().peak_dbfs,
+        );
+        let diff =
+            (r.two_regime.mean_between(300.0, 3_000.0) - r.fit.mean_between(300.0, 3_000.0)).abs();
+        assert!(
+            diff < 0.2,
+            "two_regime midrange level drifted {diff:.2} dB from 500 ms room fit"
+        );
+    }
 }
