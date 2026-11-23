@@ -20,11 +20,19 @@ use correctsound::session::{Session, read_wav};
 use correctsound::ui::graphics::Graphics;
 use correctsound::{analysis, cal, platform, restore};
 
+/// Package version with the compilation timestamp injected by `build.rs`.
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (built ",
+    env!("BUILD_TIMESTAMP"),
+    ")"
+);
+
 /// Room correction with a miniDSP UMIK-1: PipeWire + EasyEffects on Linux.
 ///
 /// Run without arguments for the step-by-step wizard.
 #[derive(Debug, Parser)]
-#[command(version, about, long_about = None)]
+#[command(version = VERSION, about, long_about = None)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -679,5 +687,14 @@ mod tests {
             PathBuf::from("/sessions/new")
         );
         assert!(pick_session_from(None, Vec::new()).is_err());
+    }
+
+    #[test]
+    fn version_includes_pkg_version_and_build_timestamp() {
+        assert!(VERSION.starts_with(env!("CARGO_PKG_VERSION")));
+        assert!(
+            VERSION.contains(" (built ") && VERSION.ends_with(" UTC)"),
+            "unexpected VERSION format: {VERSION}"
+        );
     }
 }
