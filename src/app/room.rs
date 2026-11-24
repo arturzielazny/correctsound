@@ -225,6 +225,8 @@ pub struct Derived {
     /// one ([`Derived::balance`]), dB.
     pub balance_error_db: Option<f64>,
     pub balance: Vec<(f64, f64)>,
+    /// How far the predicted `L+R` modal summation gain is from the measured one, dB.
+    pub mono_sum_error_db: Option<f64>,
 }
 
 /// Agreement that counts as describing the room well, dB.
@@ -295,6 +297,10 @@ pub struct Measured<'a> {
     pub merged: Vec<Mode>,
     /// The left speaker's level against the right one's at the lowest modes, `(Hz, dB)`.
     pub balance: Vec<(f64, f64)>,
+    /// Measured simultaneous `L+R` summation gain at the lowest modes, `(Hz, dB)`.
+    pub mono_sum: Vec<(f64, f64)>,
+    /// Direct-path distance difference `d_right − d_left` (m) at Position 1 from timing chirp.
+    pub lr_distance_diff_m: Option<f64>,
     /// The room's typical reverberation time, s.
     pub typical_t60_s: f64,
 }
@@ -304,6 +310,8 @@ impl Measured<'_> {
         Evidence {
             responses: [&self.responses[0].display, &self.responses[1].display],
             balance: &self.balance,
+            mono_sum: &self.mono_sum,
+            lr_distance_diff_m: self.lr_distance_diff_m,
         }
     }
 }
@@ -625,9 +633,11 @@ fn derive(setup: Setup, m: &Measured<'_>) -> Derived {
     let seat = seat_suggestion(&setup, &seat_map);
     let shift = shift_suggestion(&setup, &model);
     let balance_error_db = roommodel::balance_error_db(&model, &setup, &m.balance);
+    let mono_sum_error_db = roommodel::mono_sum_error_db(&model, &setup, &m.mono_sum);
     Derived {
         balance_error_db,
         balance: m.balance.clone(),
+        mono_sum_error_db,
         setup,
         model,
         agreement_db,
@@ -804,11 +814,30 @@ impl App {
         modes_hz.sort_by(f64::total_cmp);
         modes_hz.dedup_by(|a, b| (*a / *b).log2().abs() < 1.0 / 40.0);
         let balance = crate::dsp::roommodel::left_right_balance(&pairs, &modes_hz);
+        let mono_sum = match (
+            measure.positions[0].first().and_then(|a| a.bass.as_ref()),
+            measure.positions[1].first().and_then(|a| a.bass.as_ref()),
+            measure.both.as_ref().and_then(|(a, _)| a.bass.as_ref()),
+        ) {
+            (Some(bl), Some(br), Some(bb)) => {
+                crate::dsp::roommodel::mono_sum_at_modes(bl, br, bb, &modes_hz)
+            }
+            _ => Vec::new(),
+        };
+        let lr_distance_diff_m = match (measure.positions[0].first(), measure.positions[1].first())
+        {
+            (Some(al), Some(ar)) => crate::dsp::sweep::lr_delay_samples(al, ar).map(|dt| {
+                dt / f64::from(crate::dsp::SAMPLE_RATE) * crate::dsp::room::SPEED_OF_SOUND
+            }),
+            _ => None,
+        };
         Some(Measured {
             responses: [l, r],
             per_measurement,
             merged,
             balance,
+            mono_sum,
+            lr_distance_diff_m,
             typical_t60_s,
         })
     }
@@ -832,11 +861,18 @@ impl App {
             m.responses[0].display.clone(),
             m.responses[1].display.clone(),
         ];
-        let (balance, merged) = (m.balance.clone(), m.merged.clone());
+        let (balance, mono_sum, lr_distance_diff_m, merged) = (
+            m.balance.clone(),
+            m.mono_sum.clone(),
+            m.lr_distance_diff_m,
+            m.merged.clone(),
+        );
         self.room_job = Some(crate::background::spawn(move || {
             let evidence = Evidence {
                 responses: [&responses[0], &responses[1]],
                 balance: &balance,
+                mono_sum: &mono_sum,
+                lr_distance_diff_m,
             };
             (
                 generation,
@@ -1100,6 +1136,7 @@ mod tests {
             setup,
             agreement_db: 2.0,
             balance_error_db: None,
+            mono_sum_error_db: None,
         }
     }
 

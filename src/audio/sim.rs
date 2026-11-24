@@ -392,6 +392,16 @@ struct StereoChain {
 const HISTORY: usize = 1 << 16;
 /// Samples made at a time.
 const BLOCK: usize = 1024;
+/// Fixed audio-interface latency (samples, 50 ms) added to a [`Scene`]'s geometric time of flight.
+const SCENE_BASE_DELAY: usize = 2400;
+
+fn scene_delay(scene: &Scene, channel: usize, wall_m: Option<f64>, position: usize) -> usize {
+    let flight = (scene.direct_distance_m(channel, wall_m, position)
+        / crate::dsp::room::SPEED_OF_SOUND
+        * RATE)
+        .round() as usize;
+    (SCENE_BASE_DELAY + flight).min(HISTORY - 1)
+}
 
 impl SpeakerChain {
     fn new(config: &SimConfig, st: &SimState, channel: Channel, route: Route) -> Self {
@@ -422,6 +432,9 @@ impl SpeakerChain {
             .scene
             .as_ref()
             .map(|s| s.path(channel.index(), st.wall_m, st.mic_position));
+        let delay = config.scene.as_ref().map_or(room.delay, |s| {
+            scene_delay(s, channel.index(), st.wall_m, st.mic_position)
+        });
         Self {
             scene,
             scene_at: (st.wall_m, st.mic_position),
@@ -449,7 +462,7 @@ impl SpeakerChain {
             }),
             bass: vec![0.0; HISTORY],
             pos: 0,
-            delay: room.delay,
+            delay,
             gain: db_to_amplitude(room.gain_db) * st.sink_volume.powi(3),
             scratch: Vec::new(),
         }
@@ -461,6 +474,7 @@ impl SpeakerChain {
         if let (Some(path), Some((s, channel, position))) = (&mut self.scene, scene) {
             if self.scene_at != (wall_m, position) {
                 path.move_to(s.path(channel, wall_m, position));
+                self.delay = scene_delay(s, channel, wall_m, position);
                 self.scene_at = (wall_m, position);
             }
             return;

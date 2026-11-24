@@ -128,6 +128,15 @@ impl Scene {
         }
     }
 
+    /// Direct Euclidean distance from speaker `channel` to the mic at `position`, m.
+    #[must_use]
+    pub fn direct_distance_m(&self, channel: usize, wall_m: Option<f64>, position: usize) -> f64 {
+        let (a, b) = (self.speaker(channel, wall_m), self.mic(position));
+        ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2))
+            .sqrt()
+            .max(0.1)
+    }
+
     /// The path from speaker `channel` to the mic at `position`, the speakers `wall_m` from
     /// the wall behind them when moved.
     #[must_use]

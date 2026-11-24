@@ -772,10 +772,24 @@ pub struct Evidence<'a> {
     /// it tells which side of the room the speakers are on, which the bass shape alone
     /// hardly can.
     pub balance: &'a [(f64, f64)],
+    /// Measured simultaneous `L+R` summation gain `(Hz, dB)` at the room's lowest modes
+    /// (relative to incoherent power sum `0.5·(|H_L|² + |H_R|²)`), from [`mono_sum_at_modes`]:
+    /// distinguishes speakers straddling a mode's nodal line (cancellation) from speakers on
+    /// the same side of it (`+3 dB` constructive sum).
+    pub mono_sum: &'a [(f64, f64)],
+    /// Direct-path distance difference `d_right − d_left` in metres at Position 1 from the
+    /// acoustic timing chirp (positive = Right farther = seat left of centre).
+    pub lr_distance_diff_m: Option<f64>,
 }
 
 /// How much a dB of balance error counts against a dB of [`agreement_db`] in a guess.
 const BALANCE_WEIGHT: f64 = 0.5;
+/// How much a dB of `L+R` mono summation error counts against a dB of [`agreement_db`].
+const MONO_SUM_WEIGHT: f64 = 0.4;
+/// Minimum clamped `L+R` summation gain (dB) so a deep nodal cancellation stays bounded.
+const MONO_SUM_MIN_DB: f64 = -15.0;
+/// Maximum clamped `L+R` summation gain (dB; theoretical coherent max is +3.01 dB).
+const MONO_SUM_MAX_DB: f64 = 3.5;
 
 /// A room and layout that explain the measurement.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -785,13 +799,17 @@ pub struct Guess {
     pub agreement_db: f64,
     /// [`balance_error_db`], when there was a balance to compare.
     pub balance_error_db: Option<f64>,
+    /// [`mono_sum_error_db`], when a simultaneous `L+R` sweep was captured.
+    pub mono_sum_error_db: Option<f64>,
 }
 
 impl Guess {
     /// What the guesses are ranked by: lower is better.
     #[must_use]
     pub fn score(&self) -> f64 {
-        self.agreement_db + BALANCE_WEIGHT * self.balance_error_db.unwrap_or(0.0)
+        self.agreement_db
+            + BALANCE_WEIGHT * self.balance_error_db.unwrap_or(0.0)
+            + MONO_SUM_WEIGHT * self.mono_sum_error_db.unwrap_or(0.0)
     }
 }
 
@@ -837,6 +855,105 @@ pub fn left_right_balance(
 
 /// Modes above this are left out of the balance: they crowd too much for one to dominate.
 pub const BALANCE_TO_HZ: f64 = 55.0;
+
+/// Measured simultaneous `L+R` summation gain `(Hz, dB)` at each mode up to [`TRUSTED_TO_HZ`]
+/// from Position 1's `[left, right, both]` [`BassSpectrum`] captures, relative to the
+/// incoherent sum `0.5·(|H_L|² + |H_R|²)` (since `both` plays each channel at `−3 dB`).
+///
+/// Speaker roll-off and calibration cancel out identically between numerator and denominator;
+/// values near `+3 dB` mean both speakers drive the mode in phase (same side of its nodal
+/// line), while negative values mean they straddle a nodal line and cancel.
+#[must_use]
+pub fn mono_sum_at_modes(
+    left: &BassSpectrum,
+    right: &BassSpectrum,
+    both: &BassSpectrum,
+    modes_hz: &[f64],
+) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    for &hz in modes_hz.iter().filter(|&&f| f <= TRUSTED_TO_HZ) {
+        let Some((_, l, r, b)) = (-12..=12)
+            .map(|k| hz + f64::from(k) * 0.05)
+            .filter_map(|f| Some((f, left.at(f)?, right.at(f)?, both.at(f)?)))
+            .max_by(|a, b| {
+                (a.1.norm_sqr() + a.2.norm_sqr() + a.3.norm_sqr())
+                    .total_cmp(&(b.1.norm_sqr() + b.2.norm_sqr() + b.3.norm_sqr()))
+            })
+        else {
+            continue;
+        };
+        let incoh = 0.5 * (l.norm_sqr() + r.norm_sqr());
+        if incoh > 1e-30 {
+            let db =
+                super::power_to_db(b.norm_sqr() / incoh).clamp(MONO_SUM_MIN_DB, MONO_SUM_MAX_DB);
+            out.push((hz, db));
+        }
+    }
+    out
+}
+
+/// How far `setup`'s predicted `L+R` modal summation gain is from the measured `mono_sum`,
+/// dB RMS over the measured modes; `None` when no `L+R` sweep was captured.
+#[must_use]
+pub fn mono_sum_error_db(model: &Model, setup: &Setup, mono_sum: &[(f64, f64)]) -> Option<f64> {
+    if mono_sum.is_empty() {
+        return None;
+    }
+    let freqs: Vec<f64> = mono_sum.iter().map(|m| m.0).collect();
+    Some(mono_sum_error_with(
+        &Evaluator::new(model, &freqs),
+        setup,
+        mono_sum,
+    ))
+}
+
+fn mono_sum_error_with(eval: &Evaluator<'_>, setup: &Setup, mono_sum: &[(f64, f64)]) -> f64 {
+    // Average across three lateral points (±10 cm, head width) so a centred seat sitting on an
+    // exact mathematical nodal zero (y = W/2) still reveals straddling L/R cancellation.
+    let room = eval.model.room;
+    let n = mono_sum.len();
+    let mut p_both = vec![0.0; n];
+    let mut p_incoh = vec![0.0; n];
+    for dy in [-0.10, 0.0, 0.10] {
+        let seat = Point {
+            y: (setup.seat.y + dy).clamp(WALL_GAP, (room.width - WALL_GAP).max(WALL_GAP)),
+            ..setup.seat
+        };
+        let hl = eval.response(&[setup.speakers[0]], seat);
+        let hr = eval.response(&[setup.speakers[1]], seat);
+        for i in 0..n {
+            p_both[i] += (hl[i] + hr[i]).norm_sqr();
+            p_incoh[i] += hl[i].norm_sqr() + hr[i].norm_sqr();
+        }
+    }
+    let sum: f64 = mono_sum
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, meas_db))| {
+            let pred_db = if p_incoh[i] > 1e-24 {
+                super::power_to_db(p_both[i] / p_incoh[i]).clamp(MONO_SUM_MIN_DB, MONO_SUM_MAX_DB)
+            } else {
+                0.0
+            };
+            (pred_db - meas_db).powi(2)
+        })
+        .sum();
+    (sum / n.max(1) as f64).sqrt()
+}
+
+/// Lateral seat offset from the speakers' midline (m, positive = right of centre) that
+/// produces direct-path distance difference `delta_m = d_right − d_left` at distance
+/// `seat_dist` in front of speakers `spacing` m apart (exact hyperbola branch).
+fn seat_offset_m(spacing: f64, seat_dist: f64, delta_m: f64) -> f64 {
+    if !delta_m.is_finite() || delta_m.abs() < 0.04 || spacing <= 0.1 {
+        return 0.0;
+    }
+    let half = 0.5 * spacing;
+    let delta = delta_m.clamp(-spacing * 0.85, spacing * 0.85);
+    let u = -0.5 * delta;
+    let denom = (half * half - u * u).max(1e-6);
+    u * (1.0 + (seat_dist * seat_dist) / denom).sqrt()
+}
 
 /// How far `setup`'s predicted left/right balance at the seat is from the measured one,
 /// dB RMS over the frequencies measured; `None` without any.
@@ -902,6 +1019,10 @@ pub fn guess_setup(room: Room, evidence: Evidence<'_>, model: &Model) -> Option<
         model,
         &evidence.balance.iter().map(|b| b.0).collect::<Vec<f64>>(),
     );
+    let at_mono = Evaluator::new(
+        model,
+        &evidence.mono_sum.iter().map(|m| m.0).collect::<Vec<f64>>(),
+    );
     let targets: Vec<Vec<f64>> = evidence
         .responses
         .iter()
@@ -915,13 +1036,20 @@ pub fn guess_setup(room: Room, evidence: Evidence<'_>, model: &Model) -> Option<
             / 2.0,
         balance_error_db: (!evidence.balance.is_empty())
             .then(|| balance_error_with(&at_modes, setup, evidence.balance)),
+        mono_sum_error_db: (!evidence.mono_sum.is_empty())
+            .then(|| mono_sum_error_with(&at_mono, setup, evidence.mono_sum)),
     };
+    let delta_m = evidence.lr_distance_diff_m.unwrap_or(0.0);
     let consider = |x: f64, mid: f64, spacing: f64, best: &mut Option<Guess>| {
         // (The first of equally good layouts wins, as scanning them in order would.)
-        let seat_x = x + spacing * 3f64.sqrt() / 2.0;
+        let seat_dist = spacing * 3f64.sqrt() / 2.0;
+        let seat_x = x + seat_dist;
+        let seat_y = mid + seat_offset_m(spacing, seat_dist, delta_m);
         if mid - spacing / 2.0 < 0.15
             || mid + spacing / 2.0 > room.width - 0.15
             || seat_x > room.length - 0.3
+            || seat_y < 0.15
+            || seat_y > room.width - 0.15
         {
             return;
         }
@@ -941,7 +1069,7 @@ pub fn guess_setup(room: Room, evidence: Evidence<'_>, model: &Model) -> Option<
             ],
             seat: Point {
                 x: seat_x,
-                y: mid,
+                y: seat_y,
                 z: 1.1,
             },
         };
@@ -984,7 +1112,10 @@ pub fn guess_setup(room: Room, evidence: Evidence<'_>, model: &Model) -> Option<
         },
     );
     let coarse = best?.setup;
-    let (x0, mid0) = (coarse.speakers[0].x, coarse.seat.y);
+    let (x0, mid0) = (
+        coarse.speakers[0].x,
+        0.5 * (coarse.speakers[0].y + coarse.speakers[1].y),
+    );
     let spacing0 = coarse.speakers[1].y - coarse.speakers[0].y;
     let fine = in_parallel(steps(x0 - 0.15, x0 + 0.15, 0.05).collect(), &|x, best| {
         for mid in steps(mid0 - 0.15, mid0 + 0.15, 0.05) {
@@ -1125,6 +1256,8 @@ mod tests {
         let evidence = Evidence {
             responses: [&measured[0], &measured[1]],
             balance: &balance,
+            mono_sum: &[],
+            lr_distance_diff_m: None,
         };
         let g = guess_setup(ROOM, evidence, &model).expect("a layout");
         let (found, fit) = (g.setup, g.agreement_db);
@@ -1194,5 +1327,147 @@ mod tests {
         let model = Model::new(hall, &[], 0.8);
         let map = model.seat_map(&setup, 0.1);
         assert!(map.nx <= 60 && map.ny <= 60, "{}x{}", map.nx, map.ny);
+    }
+
+    #[test]
+    fn timing_offset_and_mono_sum_recover_off_center_seat_and_nodal_polarity() {
+        let model = Model::new(ROOM, &[], 0.8);
+        let spacing = 1.4;
+        let mid = 3.8;
+        let x = 0.8;
+        let seat_dist = spacing * 3f64.sqrt() / 2.0;
+        let true_off = 0.30; // seat 30 cm right of speakers' midline
+        let setup = Setup {
+            room: ROOM,
+            speakers: [
+                Point {
+                    x,
+                    y: mid - spacing / 2.0,
+                    z: 1.0,
+                },
+                Point {
+                    x,
+                    y: mid + spacing / 2.0,
+                    z: 1.0,
+                },
+            ],
+            seat: Point {
+                x: x + seat_dist,
+                y: mid + true_off,
+                z: 1.1,
+            },
+        };
+        let dist = |a: Point, b: Point| {
+            ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)).sqrt()
+        };
+        let delta_m = dist(setup.speakers[1], setup.seat) - dist(setup.speakers[0], setup.seat);
+        assert!(
+            (seat_offset_m(spacing, seat_dist, delta_m) - true_off).abs() < 1e-3,
+            "hyperbola seat offset mismatch"
+        );
+
+        let freqs = grid(12.0, 200.0);
+        let measured: Vec<Response> = (0..2)
+            .map(|c| Response {
+                freqs: freqs.clone(),
+                db: model.level_db(&[setup.speakers[c]], setup.seat, &freqs, SEAT_SPREAD_M),
+            })
+            .collect();
+        let modes_hz = [30.4, 32.7, 44.7];
+        let balance: Vec<(f64, f64)> = modes_hz
+            .iter()
+            .map(|&hz| {
+                let l = model.level_db(&[setup.speakers[0]], setup.seat, &[hz], SEAT_SPREAD_M)[0];
+                let r = model.level_db(&[setup.speakers[1]], setup.seat, &[hz], SEAT_SPREAD_M)[0];
+                (hz, l - r)
+            })
+            .collect();
+        let mono_sum: Vec<(f64, f64)> = modes_hz
+            .iter()
+            .map(|&hz| {
+                let hl = model.response(&[setup.speakers[0]], setup.seat, &[hz])[0];
+                let hr = model.response(&[setup.speakers[1]], setup.seat, &[hz])[0];
+                let db = super::super::power_to_db(
+                    (hl + hr).norm_sqr() / (hl.norm_sqr() + hr.norm_sqr()).max(1e-30),
+                )
+                .clamp(MONO_SUM_MIN_DB, MONO_SUM_MAX_DB);
+                (hz, db)
+            })
+            .collect();
+
+        let evidence = Evidence {
+            responses: [&measured[0], &measured[1]],
+            balance: &balance,
+            mono_sum: &mono_sum,
+            lr_distance_diff_m: Some(delta_m),
+        };
+        let g = guess_setup(ROOM, evidence, &model).expect("guess");
+        let got_off = g.setup.seat.y - 0.5 * (g.setup.speakers[0].y + g.setup.speakers[1].y);
+        assert!(
+            (got_off - true_off).abs() < 0.08,
+            "expected off-centre seat +{true_off:.2} m, got {got_off:+.2} m ({:?})",
+            g.setup
+        );
+        assert!(
+            g.mono_sum_error_db.expect("mono sum error") < 1.5,
+            "expected low L+R modal summation error: {g:?}"
+        );
+
+        // Verify mono_sum decisively distinguishes speakers straddling a mode's nodal line
+        // (cancelling (0,1,0)) from speakers on the same side of it (summing to +3 dB).
+        let rect = Room {
+            length: 5.64,
+            width: 4.0,
+            height: 2.7,
+        };
+        let rect_model = Model::new(rect, &[], 0.8);
+        let side_hz = rect.mode_hz([0, 1, 0]);
+        let same_side = Setup {
+            room: rect,
+            speakers: [
+                Point {
+                    x: 0.7,
+                    y: 2.4,
+                    z: 1.0,
+                },
+                Point {
+                    x: 0.7,
+                    y: 3.6,
+                    z: 1.0,
+                },
+            ],
+            seat: Point {
+                x: 1.9,
+                y: 3.0,
+                z: 1.1,
+            },
+        };
+        let straddling = Setup {
+            room: rect,
+            speakers: [
+                Point {
+                    x: 0.7,
+                    y: 1.2,
+                    z: 1.0,
+                },
+                Point {
+                    x: 0.7,
+                    y: 2.8,
+                    z: 1.0,
+                },
+            ],
+            seat: Point {
+                x: 1.9,
+                y: 2.8,
+                z: 1.1,
+            },
+        };
+        let err_same = mono_sum_error_db(&rect_model, &same_side, &[(side_hz, 3.0)]).expect("err");
+        let err_straddling =
+            mono_sum_error_db(&rect_model, &straddling, &[(side_hz, 3.0)]).expect("err");
+        assert!(
+            err_same < 1.5 && err_straddling > 10.0,
+            "expected L+R summation to reject straddling nodal cancellation: same={err_same:.1}, straddling={err_straddling:.1}"
+        );
     }
 }

@@ -708,6 +708,7 @@ mod tests {
                 }),
                 agreement_db: 2.0,
                 balance_error_db: None,
+                mono_sum_error_db: None,
             }],
         );
         assert!(app.room.guessed_for(gen_before));

@@ -372,8 +372,15 @@ fn balance_line(d: &Derived) -> Option<Line<'static>> {
             Style::default().fg(Color::LightRed),
         ))
     } else {
+        let mono_note = match d.mono_sum_error_db {
+            Some(me) if me > WRONG_SIDE_DB => {
+                format!(" (L+R modal sum differs by {me:.1} dB)")
+            }
+            Some(me) => format!(" (L+R sum ±{me:.1} dB)"),
+            None => String::new(),
+        };
         Line::from(Span::styled(
-            format!("{text} This layout agrees within {err:.1} dB."),
+            format!("{text} This layout agrees within {err:.1} dB{mono_note}."),
             Style::default().fg(Color::DarkGray),
         ))
     })
