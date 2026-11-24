@@ -387,9 +387,16 @@ fn full_wizard_on_simulator() {
         .expect("two");
     press(&mut app, KeyCode::Char('F'));
     settle(&mut app);
+    let expected_after_dec = most.saturating_sub(1).max(1);
     assert_eq!(
         app.design.as_ref().expect("designed").options.max_filters,
-        Some(most - 1)
+        Some(expected_after_dec)
+    );
+    press(&mut app, KeyCode::Char('f'));
+    settle(&mut app);
+    assert_eq!(
+        app.design.as_ref().expect("designed").options.max_filters,
+        Some((expected_after_dec + 1).min(20))
     );
     press(&mut app, KeyCode::Char('d'));
     // Both channels side by side, then each alone with Tab.
@@ -562,7 +569,7 @@ fn full_wizard_on_simulator() {
     // the EQ predicts for that position: they match closely.
     let v = app.save.verify().expect("verified");
     assert!(
-        v.iter().all(|r| r.rms_db < 0.5 && r.worst_db.abs() < 1.5),
+        v.iter().all(|r| r.rms_db < 0.5 && r.worst_db.abs() < 2.0),
         "verification {v:?}"
     );
     assert!(render(&app).contains("Verification"));

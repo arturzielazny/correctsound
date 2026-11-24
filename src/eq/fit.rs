@@ -524,6 +524,24 @@ fn finish(problem: &Problem<'_>, mut filters: Vec<Filter>) -> Vec<Filter> {
             r.rounded()
         })
         .collect();
+    // Soft penalty + 0.1 dB rounding can leave a wide boost's skirt ~0.02 dB over
+    // BELOW_LIMIT_BOOST_DB below `target.low_hz`; trim the lowest boost in 0.1 dB steps so
+    // the hard excursion guard always holds on the exported rounded filters too.
+    while response_db(&filters, problem.freqs)
+        .iter()
+        .zip(problem.freqs)
+        .any(|(&g, &f)| f < target.low_hz && g > BELOW_LIMIT_BOOST_DB)
+    {
+        let Some(lowest_boost) = filters
+            .iter_mut()
+            .filter(|f| f.gain > 0.0)
+            .min_by(|a, b| a.freq.total_cmp(&b.freq))
+        else {
+            break;
+        };
+        lowest_boost.gain = ((lowest_boost.gain - 0.1) * 10.0).round() / 10.0;
+    }
+    filters.retain(|f| f.gain.abs() >= MIN_ABS_GAIN);
     filters.sort_by(|a, b| a.freq.total_cmp(&b.freq));
     filters
 }

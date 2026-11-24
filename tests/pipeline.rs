@@ -430,6 +430,11 @@ fn all_correction_methods_work_with_multiple_mic_positions_in_living_room() {
         }
         for c in 0..2 {
             assert!(
+                d.channels[c].target.low_hz < 60.0,
+                "{method} ch {c}: living_room 42 Hz speaker should not roll off at {:.1} Hz due to SBIR dip",
+                d.channels[c].target.low_hz
+            );
+            assert!(
                 d.channels[c].rms_after_db < d.channels[c].rms_before_db,
                 "{method} ch {c}: multi-position RMS did not improve ({:.2} -> {:.2}), filters={:?}",
                 d.channels[c].rms_before_db,

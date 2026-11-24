@@ -1004,6 +1004,18 @@ impl App {
         crate::dsp::modes::merge(&all)
     }
 
+    /// Room modes to show in the Decay overlay (`w`): the highlighted benchmarked method's
+    /// post-EQ modes when inspecting Compare results on `Step::Save`, else the raw room's.
+    #[must_use]
+    pub fn active_modes(&self, c: usize) -> Vec<crate::dsp::modes::Mode> {
+        if self.step == Step::Save
+            && let Some(entry) = self.save.benchmark.highlighted_entry()
+        {
+            return entry.analyses[c].modes.clone();
+        }
+        self.modes(c)
+    }
+
     /// The room's typical reverberation time for speaker `c`, s: the median of its
     /// per-octave T60s (125 Hz–4 kHz) over the mic positions.
     #[must_use]

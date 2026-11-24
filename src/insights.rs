@@ -796,7 +796,9 @@ mod tests {
         use crate::eq::{CorrectionMethod, DesignContext, target::DesignOptions};
         use std::sync::{Arc, Mutex};
 
-        let config = SimConfig::living_room();
+        // `SimConfig::default()` has strong +8..+10 dB room resonances above the passband target
+        // (at 33, 97, 122 Hz) that FIR must cut and Curiosities must report as "cut by the EQ".
+        let config = SimConfig::default();
         let state = Arc::new(Mutex::new(SimState::default()));
         let backend = SimBackend::new(config.clone(), state);
         let sweep = Sweep::new(SweepParams::default());

@@ -138,7 +138,7 @@ pub(super) fn decay(frame: &mut Frame<'_>, area: Rect, app: &App, gfx: &mut Grap
         )));
         lines.push(Line::from(""));
     }
-    let modes = app.modes(c);
+    let modes = app.active_modes(c);
     if ringing.is_empty() {
         lines.push(Line::from(ok("No note rings much longer")));
         lines.push(Line::from("  than the rest."));

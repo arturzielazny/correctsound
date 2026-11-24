@@ -378,6 +378,9 @@ fn fit_channel_bass_and_refine(
         );
     }
 
+    // Merge any bass peaking filters that converged onto the same spot before final polish.
+    merge_bass_duplicates(&mut filters, fixed_prefix);
+
     // Final polish of the bass filters (keeping the shared treble prefix locked).
     if filters.len() > fixed_prefix {
         lm_refine(
@@ -401,6 +404,34 @@ fn fit_channel_bass_and_refine(
     }
     filters.sort_by(|a, b| a.freq.total_cmp(&b.freq));
     filters
+}
+
+/// Merges adjacent same-sign bass peaking filters that converged onto the same frequency and Q,
+/// provided their combined gain fits within `[-IDEAL_MAX_CUT_DB, IDEAL_MAX_BOOST_DB]`.
+fn merge_bass_duplicates(filters: &mut Vec<Filter>, fixed_prefix: usize) {
+    let mut i = fixed_prefix;
+    while i < filters.len() {
+        let mut j = i + 1;
+        while j < filters.len() {
+            let (a, b) = (filters[i], filters[j]);
+            let summed = a.gain + b.gain;
+            if a.kind == FilterKind::Peaking
+                && b.kind == FilterKind::Peaking
+                && a.gain.signum() == b.gain.signum()
+                && (-IDEAL_MAX_CUT_DB..=IDEAL_MAX_BOOST_DB).contains(&summed)
+                && (a.freq / b.freq).log2().abs() < 1.0 / 24.0
+                && (a.q / b.q - 1.0).abs() < 0.15
+            {
+                filters[i].gain = summed;
+                filters[i].freq = (a.freq * b.freq).sqrt();
+                filters[i].q = 0.5 * (a.q + b.q);
+                filters.remove(j);
+            } else {
+                j += 1;
+            }
+        }
+        i += 1;
+    }
 }
 
 /// Damped Levenberg-Marquardt joint optimization over `(log2 f, gain, log2 Q)` for

@@ -274,6 +274,9 @@ pub(super) fn filter_curves(
     let mut curves = Vec::new();
     let (mut cut_labelled, mut boost_labelled) = (false, false);
     for f in filters {
+        if f.kind == crate::eq::FilterKind::AllPass {
+            continue;
+        }
         let db = response_db(std::slice::from_ref(f), &freqs);
         let (series, label) = if f.gain < 0.0 {
             let first = !std::mem::replace(&mut cut_labelled, true);

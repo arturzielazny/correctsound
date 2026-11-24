@@ -252,7 +252,7 @@ impl Target {
         if self.rolloff_fc_hz <= 0.0 || self.rolloff_order <= 0.0 {
             return 0.0;
         }
-        let f = freq.max(CUT_FLOOR_HZ / 1.1);
+        let f = freq.max(1.0);
         let ratio = (self.rolloff_fc_hz / f).powf(2.0 * self.rolloff_order);
         10.0 * (1.0 + ratio).log10()
     }
@@ -343,16 +343,23 @@ fn fit_smooth_rolloff(
     smooth_1oct: &[f64],
     target: &Target,
 ) -> (f64, f64, Vec<(f64, f64)>) {
+    // At `low_hz` the speaker sits ~ROLLOFF_DB below flat `reference_db`, which is
+    // `delta_knee` below the un-shelved tilted slope `slope_db_at(low_hz)`. Anchoring the
+    // Butterworth curve to `delta_knee` (independent of `bass_shelf_db`) places `fc` right at
+    // the speaker's true enclosure corner while keeping `Natural − Studio` equal to the pure
+    // smooth bass shelf at every frequency.
+    let delta_knee =
+        (target.slope_db_at(target.low_hz) - (target.reference_db - ROLLOFF_DB)).max(ROLLOFF_DB);
     // Use the 70th-percentile slope (lower 30th-percentile response envelope) below `low_hz` so
     // a booming sub-bass room mode (like a +13 dB mode at 45 Hz) cannot drag the target upward.
     let mut slopes: Vec<f64> = fit
         .freqs
         .iter()
         .zip(smooth_1oct)
-        .filter(|&(&f, _)| f >= CUT_FLOOR_HZ && f <= target.low_hz * 0.80)
+        .filter(|&(&f, _)| f >= GRID_LOW_HZ && f <= target.low_hz * 0.80)
         .filter_map(|(&f, &d)| {
             let oct = (target.low_hz / f).log2();
-            let extra_drop = (target.slope_db_at(f) - d) - 3.0;
+            let extra_drop = (target.slope_db_at(f) - d) - delta_knee;
             (oct > 0.2).then(|| extra_drop / oct)
         })
         .collect();
@@ -364,16 +371,16 @@ fn fit_smooth_rolloff(
         slopes[idx].clamp(ROLLOFF_SLOPE_MIN, ROLLOFF_SLOPE_MAX)
     };
     let order = slope / 6.0;
-    let fc = target.low_hz;
+    let ratio_at_knee = (crate::dsp::db_to_power(delta_knee) - 1.0).max(1.0);
+    let fc = target.low_hz * ratio_at_knee.powf(1.0 / (2.0 * order));
 
-    let lo_bound = CUT_FLOOR_HZ / 1.1;
     let pts: Vec<(f64, f64)> = fit
         .freqs
         .iter()
         .copied()
-        .filter(|&f| f >= lo_bound && f <= target.low_hz)
+        .filter(|&f| f >= GRID_LOW_HZ && f <= target.low_hz)
         .map(|f| {
-            let drop = 10.0 * (1.0 + (fc / f.max(lo_bound)).powf(2.0 * order)).log10();
+            let drop = 10.0 * (1.0 + (fc / f.max(1.0)).powf(2.0 * order)).log10();
             (f, target.passband_db_at(f) - drop)
         })
         .collect();
@@ -416,32 +423,49 @@ fn interpolate(points: &[(f64, f64)], freq: f64) -> f64 {
     }
 }
 
-/// Searching down from here, the first frequency where the octave-averaged response
-/// is [`ROLLOFF_DB`] under target is the speaker's low-frequency limit.
+/// Searching down from here, the speaker's low-frequency limit is where the response stays
+/// [`ROLLOFF_DB`] below reference all the way down to [`GRID_LOW_HZ`].
 const ROLLOFF_SEARCH_FROM_HZ: f64 = 200.0;
 const ROLLOFF_DB: f64 = 6.0;
 
-/// The speaker's bass limit: where the response, averaged in dB over one octave, first
-/// falls [`ROLLOFF_DB`] below target going down. Averaging dB (not power) over a whole
-/// octave keeps a single room-mode spike below the roll-off from looking like bass
-/// extension, and a single narrow cancellation above it from looking like a roll-off.
+/// The speaker's bass limit: below it the asymmetric 1-octave 75th-percentile envelope stays
+/// more than [`ROLLOFF_DB`] below [`Target::reference_db`] all the way down to [`GRID_LOW_HZ`]
+/// (a genuine enclosure roll-off, unlike a 70–100 Hz room/SBIR cancellation dip that recovers
+/// below it).
+///
+/// Over the asymmetric 1-octave window `[f·2^(-0.75) .. f·2^(+0.25)]`, 75% of the window lies
+/// below `f` and 25% above `f`, so on any monotonic roll-off slope (12–24 dB/oct) the 75th
+/// percentile equals the curve value at `f` with zero slope bias. At the same time, narrow room
+/// cancellation notches below 25% of an octave cannot fake an early roll-off, and a single
+/// narrow room-mode spike below the roll-off cannot fake bass extension. Comparing against flat
+/// `reference_db` keeps the detected physical bass limit invariant to user tilt and preset.
 fn rolloff(response: &Response, target: &Target) -> Option<f64> {
     let dev: Vec<f64> = response
-        .freqs
+        .db
         .iter()
-        .zip(&response.db)
-        .map(|(&f, &d)| d - target.slope_db_at(f))
+        .map(|&d| d - target.reference_db)
         .collect();
-    let half = (POINTS_PER_OCTAVE / 2.0).round() as usize;
+    let lo_span = (POINTS_PER_OCTAVE * 0.75).round() as usize;
+    let hi_span = (POINTS_PER_OCTAVE * 0.25).round() as usize;
     let start = response
         .freqs
         .iter()
         .rposition(|&f| f <= ROLLOFF_SEARCH_FROM_HZ)?;
-    (0..=start).rev().find_map(|i| {
-        let window = &dev[i.saturating_sub(half)..(i + half + 1).min(dev.len())];
-        let mean = window.iter().sum::<f64>() / window.len() as f64;
-        (mean < -ROLLOFF_DB).then_some(response.freqs[i])
-    })
+    let mut scratch = Vec::with_capacity(lo_span + hi_span + 1);
+    let first_ok = (0..=start).find(|&i| {
+        let lo = i.saturating_sub(lo_span);
+        let hi = (i + hi_span + 1).min(dev.len());
+        scratch.clear();
+        scratch.extend_from_slice(&dev[lo..hi]);
+        scratch.sort_by(f64::total_cmp);
+        let idx = ((scratch.len() - 1) * 3) / 4;
+        scratch[idx] >= -ROLLOFF_DB
+    });
+    match first_ok {
+        Some(0) => None,
+        Some(i) => Some(response.freqs[i - 1]),
+        None => Some(response.freqs[start]),
+    }
 }
 
 #[cfg(test)]
@@ -611,5 +635,33 @@ mod tests {
             "warm +80 Hz: {gain_warm_80}"
         );
         assert!((natural.db_at(1000.0) - studio.db_at(1000.0)).abs() < 0.02);
+    }
+
+    #[test]
+    fn sbir_cancellation_dip_above_rolloff_is_not_mistaken_for_bass_limit() {
+        // A 42 Hz speaker with a deep -15 dB wall-cancellation dip across 70-105 Hz that
+        // recovers to full bass output from 35-65 Hz.
+        let r = response(|f| {
+            let base = if f >= 42.0 {
+                80.0
+            } else {
+                80.0 - 18.0 * (42.0 / f).log2()
+            };
+            let sbir_dip = -15.0 * (-((f / 85.0).log2() / 0.25).powi(2)).exp();
+            base + sbir_dip
+        });
+        let t = Target::for_response(&r, &DesignOptions::default());
+        assert!(
+            t.low_hz < 45.0,
+            "SBIR dip at 85 Hz must not fool low_hz into rolling off early; got {:.1} Hz",
+            t.low_hz
+        );
+        // Smooth roll-off all the way to 20 Hz (no flat horizontal stub at 20-22.7 Hz).
+        assert!(
+            t.db_at(20.0) < t.db_at(22.7) - 0.5,
+            "target flattened out between 22.7 Hz ({:.2}) and 20 Hz ({:.2})",
+            t.db_at(22.7),
+            t.db_at(20.0)
+        );
     }
 }

@@ -256,13 +256,13 @@ fn step_hints(app: &App) -> &'static str {
         }
         Step::Save if app.measure.running() || app.batch_designing() => "s stop",
         Step::Save if app.save.benchmark.is_done() && app.save.applied().is_some() => {
-            "↑/↓ inspect   Space pick   d curve/decay   l listen   a install   Tab ch   u roll back   Enter/q done"
+            "↑/↓ inspect   Space pick   d curve/decay   l listen   a install   Tab ch/L+R   u roll back   Esc back   Enter/q done"
         }
         Step::Save if app.save.benchmark.is_done() && app.save.audition_applied.is_some() => {
-            "↑/↓ inspect   Space pick   d curve/decay   l listen   a install   Tab ch   u stop   Enter/q done"
+            "↑/↓ inspect   Space pick   d curve/decay   l listen   a install   Tab ch/L+R   u stop   Esc back   Enter/q done"
         }
         Step::Save if app.save.benchmark.is_done() => {
-            "↑/↓ inspect   Space pick   d curve/decay   l listen   a install   Tab ch   Enter/q done"
+            "↑/↓ inspect   Space pick   d curve/decay   l listen   a install   Tab ch/L+R   Esc back   Enter/q done"
         }
         Step::Save if app.save.applied().is_some() => {
             "v verify   b benchmark   p presets   u roll back   Tab ch   Enter/q keep   Esc back"
