@@ -271,21 +271,7 @@ impl System for Linux {
     }
 
     fn check_routing(&mut self, route: Route, sink: &Device) -> Result<Routing> {
-        let expected = match route {
-            Route::Hardware => sink.name.as_str(),
-            Route::ThroughEq => EASYEFFECTS_SINK,
-        };
-        let links = pipewire::Dump::load()?.links_from(pw_cat::PLAYBACK_NODE);
-        Ok(if links.is_empty() {
-            Routing::Pending
-        } else if links.iter().all(|l| l == expected) {
-            Routing::Ok
-        } else {
-            Routing::Wrong(format!(
-                "the sweep was routed to {} instead of {expected} (check EasyEffects' settings)",
-                links.join(", ")
-            ))
-        })
+        Ok(pipewire::Dump::load()?.check_routing(pw_cat::PLAYBACK_NODE, route, sink))
     }
 
     fn apply_eq(&mut self, eq: &EqSet, backup_parent: &Path, sink: &Device) -> Result<Applied> {

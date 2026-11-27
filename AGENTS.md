@@ -80,7 +80,8 @@ Words the user sees about the OS come from the platform too: `GainSetting` label
   streams set `node.dont-move`; without it, EasyEffects re-routes any new output stream into
   its own sink, and the measurement would include the existing EQ. The playback stream's links
   are checked during every sweep, and the sweep is abandoned if it reaches anything except the
-  chosen output.
+  chosen output (and for `Route::ThroughEq`, EasyEffects' own downstream link to the chosen
+  hardware sink is checked too, catching cases where EasyEffects forwards to laptop speakers).
 - The UMIK-1's 0° calibration URL is `…/umikcal/umik.php/<serial>.txt` (not `umik00.php`); an
   unknown serial returns HTTP 200 with an HTML error, which is detected.
 - SPL = dBFS + 124 − sensitivity factor (matches REW on a current UMIK-1). Older 18 dB-gain
@@ -129,6 +130,13 @@ Words the user sees about the OS come from the platform too: `GainSetting` label
 - Never commit personal data: real calibration files (they carry the mic's serial),
   unscrubbed device dumps (host and user names), recordings of a room, anything in
   `private/`.
+- Avoid invoking the `easyeffects` binary directly from agent shell commands when reading
+  `~/.config/easyeffects/db/easyeffectsrc` or `pw-dump` will answer the question. EasyEffects 8
+  initialises Qt's `QApplication` before parsing flags (even `--help`, `-a`, `-b`), so running
+  it without a display socket (including inside a display-less sandbox, or if an approval/safety
+  probe runs `easyeffects --help` in the sandbox) aborts with `SIGABRT` and triggers a core
+  dump / crash notification. If you must run `easyeffects` headless, pass
+  `QT_QPA_PLATFORM=offscreen`.
 
 ## Before you finish
 

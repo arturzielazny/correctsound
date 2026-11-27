@@ -30,6 +30,14 @@ pub fn data_dir() -> PathBuf {
 fn cli(args: &[&str]) -> Result<String> {
     let mut cmd = Command::new("easyeffects");
     cmd.args(args).env("LC_ALL", "C");
+    // EasyEffects 8 initialises Qt's QApplication even for pure CLI queries (-b, -a, -l);
+    // without a display (TTY, SSH, headless), Qt aborts with SIGABRT unless offscreen is set.
+    if std::env::var_os("QT_QPA_PLATFORM").is_none()
+        && std::env::var_os("WAYLAND_DISPLAY").is_none()
+        && std::env::var_os("DISPLAY").is_none()
+    {
+        cmd.env("QT_QPA_PLATFORM", "offscreen");
+    }
     run_with_timeout(
         cmd,
         Duration::from_secs(10),

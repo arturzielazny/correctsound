@@ -189,15 +189,96 @@ impl Dump {
             .any(|o| prop(o, "node.name") == Some("easyeffects_sink"))
     }
 
+    /// Hardware or virtual `Audio/Sink` node names that EasyEffects' output chain (`ee_*`) is
+    /// currently linked to (excluding `easyeffects_sink` itself).
+    #[must_use]
+    pub fn easyeffects_outputs(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .links()
+            .filter_map(|(from, to)| {
+                let from = self.name_of(from)?;
+                if !from.starts_with("ee_") {
+                    return None;
+                }
+                let node = self
+                    .nodes()
+                    .find(|o| o.get("id").and_then(Value::as_u64) == Some(to))?;
+                if prop(node, "media.class") != Some("Audio/Sink") {
+                    return None;
+                }
+                let name = prop(node, "node.name")?;
+                (name != super::EASYEFFECTS_SINK).then(|| name.to_owned())
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// The hardware sink EasyEffects' output is currently linked to.
     #[must_use]
     pub fn easyeffects_output(&self) -> Option<String> {
         let sinks = self.hardware_sinks();
-        self.links().find_map(|(from, to)| {
-            let from = self.name_of(from)?;
-            let to = self.name_of(to)?;
-            (from.starts_with("ee_") && sinks.iter().any(|s| s.name == to)).then(|| to.to_owned())
-        })
+        self.easyeffects_outputs()
+            .into_iter()
+            .find(|to| sinks.iter().any(|s| s.name == *to))
+    }
+
+    /// Checks whether `playback_node` is linked to the expected destination for `route`, and
+    /// for [`crate::audio::Route::ThroughEq`] also verifies EasyEffects' downstream output
+    /// forwards to `sink` rather than another device (e.g. laptop speakers).
+    #[must_use]
+    pub fn check_routing(
+        &self,
+        playback_node: &str,
+        route: crate::audio::Route,
+        sink: &Device,
+    ) -> crate::platform::Routing {
+        use crate::audio::Route;
+        use crate::platform::Routing;
+
+        let expected = match route {
+            Route::Hardware => sink.name.as_str(),
+            Route::ThroughEq => super::EASYEFFECTS_SINK,
+        };
+        let links = self.links_from(playback_node);
+        if links.is_empty() {
+            return Routing::Pending;
+        }
+        if !links.iter().all(|l| l == expected) {
+            return Routing::Wrong(format!(
+                "the sweep was routed to {} instead of {expected} (check EasyEffects' settings)",
+                links.join(", ")
+            ));
+        }
+        if route == Route::ThroughEq {
+            let outputs = self.easyeffects_outputs();
+            if outputs.is_empty() {
+                return Routing::Pending;
+            }
+            if !outputs.iter().all(|o| o == &sink.name) {
+                let actual: Vec<String> = outputs
+                    .iter()
+                    .map(|name| {
+                        self.node_by_name(name)
+                            .map(|d| d.description)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| name.clone())
+                    })
+                    .collect();
+                let wanted = if sink.description.is_empty() {
+                    sink.name.as_str()
+                } else {
+                    sink.description.as_str()
+                };
+                return Routing::Wrong(format!(
+                    "EasyEffects is sending its output to {} instead of {wanted} (select \
+                     {wanted} as the output device in EasyEffects)",
+                    actual.join(", ")
+                ));
+            }
+        }
+        Routing::Ok
     }
 
     /// The default sink from the `default` metadata.
@@ -343,5 +424,64 @@ mod tests {
             "alsa_input.usb-miniDSP_Ltd._UMIK-1_1-00.mono-fallback"
         );
         assert!(d.node_by_name("no_such_pipewire_node").is_none());
+    }
+
+    #[test]
+    fn check_routing_catches_easyeffects_forwarding_to_wrong_sink() {
+        use crate::audio::Route;
+        use crate::platform::Routing;
+
+        // In pw-dump.json, `spotify` is linked to `easyeffects_sink`, and EasyEffects'
+        // output chain (`ee_soe_*`) is linked to `HDMI4__sink`.
+        let d = Dump::parse(DUMP).expect("valid dump");
+        let hdmi4 = d
+            .node_by_name("alsa_output.pci-0000_c1_00.1.HiFi__HDMI4__sink")
+            .expect("HDMI4 sink in dump");
+        let other = Device {
+            id: "999".into(),
+            name: "alsa_output.pci-0000_c1_00.6.HiFi__Speaker__sink".into(),
+            description: "Laptop Speakers".into(),
+            stereo: true,
+        };
+
+        assert_eq!(
+            d.check_routing("spotify", Route::ThroughEq, &hdmi4),
+            Routing::Ok
+        );
+        match d.check_routing("spotify", Route::ThroughEq, &other) {
+            Routing::Wrong(msg) => {
+                assert!(
+                    msg.contains("EasyEffects is sending its output to")
+                        && msg.contains("Laptop Speakers")
+                        && msg.contains(&hdmi4.description),
+                    "unexpected message: {msg}"
+                );
+            }
+            got => panic!("expected Routing::Wrong, got {got:?}"),
+        }
+        // Hardware route rejects a playback stream captured by easyeffects_sink.
+        assert!(matches!(
+            d.check_routing("spotify", Route::Hardware, &hdmi4),
+            Routing::Wrong(_)
+        ));
+        // Unlinked playback node stays Pending.
+        assert_eq!(
+            d.check_routing("no_such_playback_node", Route::ThroughEq, &hdmi4),
+            Routing::Pending
+        );
+        // ThroughEq with playback linked to easyeffects_sink but no downstream ee_* link yet
+        // stays Pending until EasyEffects connects its output.
+        let synthetic = Dump::parse(
+            r#"[
+                {"id": 1, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "correctsound-playback", "media.class": "Stream/Output/Audio"}}},
+                {"id": 2, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "easyeffects_sink", "media.class": "Audio/Sink"}}},
+                {"id": 3, "type": "PipeWire:Interface:Link", "info": {"output-node-id": 1, "input-node-id": 2}}
+            ]"#,
+        )
+        .expect("synthetic dump");
+        assert_eq!(
+            synthetic.check_routing("correctsound-playback", Route::ThroughEq, &hdmi4),
+            Routing::Pending
+        );
     }
 }
