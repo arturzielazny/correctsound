@@ -99,11 +99,27 @@ pub(super) fn decay(frame: &mut Frame<'_>, area: Rect, app: &App, gfx: &mut Grap
     };
     let [chart, side] =
         Layout::horizontal([Constraint::Min(40), Constraint::Length(40)]).areas(area);
-    // Both speakers against the louder one's start for the active view, so Tab keeps the scale.
-    let top = (0..2)
-        .filter_map(|ch| app.active_waterfall(ch))
-        .map(|(_, w)| w.peak())
-        .fold(0.0, f64::max);
+    // Both speakers share one scale; when inspecting a verified EQ method, lock the level scale
+    // to Raw's broadband reference so cutting a +20 dB modal spike does not shift the whole
+    // waterfall upward.
+    let active_wfs = [app.active_waterfall(0), app.active_waterfall(1)];
+    let active_refs = [
+        active_wfs[0].as_ref().map(|(_, wf)| wf),
+        active_wfs[1].as_ref().map(|(_, wf)| wf),
+    ];
+    let top = if method_label.is_some() {
+        let raw_refs = [
+            app.measure.positions[0].first().map(|a| &a.waterfall),
+            app.measure.positions[1].first().map(|a| &a.waterfall),
+        ];
+        crate::dsp::decay::Waterfall::aligned_top(&raw_refs, &active_refs)
+    } else {
+        active_refs
+            .iter()
+            .flatten()
+            .map(|wf| wf.peak())
+            .fold(0.0, f64::max)
+    };
     let slices: Vec<Vec<f64>> = (0..w.power.len())
         .map(|k| w.slice_db_from(k, top).db)
         .collect();

@@ -807,20 +807,30 @@ fn draw_decay_pane(
 
     let label = active_method.map_or("Raw (no EQ)", |(m, _, _)| m.label());
     if app.compare.mono_lr_view {
+        let raw_wf = app.measure.both.as_ref().map(|(a, _)| &a.waterfall);
         let wf = match active_verified {
             Some(v) => v.verify_both.as_ref().map(|(a, _)| &a.waterfall),
-            None => app.measure.both.as_ref().map(|(a, _)| &a.waterfall),
+            None => raw_wf,
         };
         if let Some(w) = wf {
-            let top = w.peak();
+            let top = if active_verified.is_some() {
+                crate::dsp::decay::Waterfall::aligned_top(&[raw_wf], &[Some(w)])
+            } else {
+                w.peak()
+            };
             let slices: Vec<Vec<f64>> = (0..w.power.len())
                 .map(|k| w.slice_db_from(k, top).db)
                 .collect();
             let marks: Vec<f64> = w.ringing(30.0).iter().take(4).map(|r| r.hz).collect();
+            let scale_note = if active_verified.is_some() {
+                " (same scale as raw)"
+            } else {
+                ""
+            };
             plot::draw_decay(
                 frame,
                 area,
-                &format!("L+R (summed mono) — {label}: bass decay"),
+                &format!("L+R (summed mono) — {label}: bass decay{scale_note}"),
                 plot::Decay {
                     times_ms: &w.times_ms,
                     freqs: &w.freqs,
@@ -841,11 +851,22 @@ fn draw_decay_pane(
 
     let shown = app.shown.channels();
     let columns = Layout::horizontal(vec![Constraint::Fill(1); shown.len()]).split(area);
+    let raw_wfs: [Option<&crate::dsp::decay::Waterfall>; 2] =
+        [0, 1].map(|c| app.measure.positions[c].first().map(|a| &a.waterfall));
     let wfs: [Option<&crate::dsp::decay::Waterfall>; 2] = [0, 1].map(|c| match active_verified {
         Some(v) => Some(&v.analyses[c].waterfall),
-        None => app.measure.positions[c].first().map(|a| &a.waterfall),
+        None => raw_wfs[c],
     });
-    let top = wfs.iter().flatten().map(|w| w.peak()).fold(0.0, f64::max);
+    let top = if active_verified.is_some() {
+        crate::dsp::decay::Waterfall::aligned_top(&raw_wfs, &wfs)
+    } else {
+        wfs.iter().flatten().map(|w| w.peak()).fold(0.0, f64::max)
+    };
+    let scale_note = if active_verified.is_some() {
+        " (same scale as raw)"
+    } else {
+        ""
+    };
     for (&c, &col) in shown.iter().zip(columns.iter()) {
         let ch_name = if c == 0 { "Left" } else { "Right" };
         if let Some(w) = wfs[c] {
@@ -856,7 +877,7 @@ fn draw_decay_pane(
             plot::draw_decay(
                 frame,
                 col,
-                &format!("{ch_name} — {label}: bass decay"),
+                &format!("{ch_name} — {label}: bass decay{scale_note}"),
                 plot::Decay {
                     times_ms: &w.times_ms,
                     freqs: &w.freqs,

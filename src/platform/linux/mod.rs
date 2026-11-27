@@ -274,7 +274,13 @@ impl System for Linux {
         Ok(pipewire::Dump::load()?.check_routing(pw_cat::PLAYBACK_NODE, route, sink))
     }
 
-    fn apply_eq(&mut self, eq: &EqSet, backup_parent: &Path, sink: &Device) -> Result<Applied> {
+    fn apply_eq(
+        &mut self,
+        eq: &EqSet,
+        preset_tag: &str,
+        backup_parent: &Path,
+        sink: &Device,
+    ) -> Result<Applied> {
         let target = pipewire::Dump::load()
             .ok()
             .and_then(|d| d.route_description(&sink.name))
@@ -286,6 +292,7 @@ impl System for Linux {
         let before = self.take_or_capture_before()?;
         let (applied, file) = match easyeffects::apply(
             eq,
+            preset_tag,
             backup_parent,
             target.as_ref(),
             before.autoload.as_ref(),

@@ -150,7 +150,7 @@ pub struct CompareState {
     pub written: Vec<PathBuf>,
     /// Directory containing exported multi-method files from `e`, if exported.
     pub exported_dir: Option<PathBuf>,
-    /// Comparison presets exported into the EQ host (`CoSo-Cmp-*`) via `e`.
+    /// Comparison presets exported into the EQ host (`CoSo-Compare-*`) via `e`.
     pub exported_presets: Vec<String>,
     /// Path to `benchmark-summary.txt`, once written.
     pub summary_path: Option<PathBuf>,
@@ -876,6 +876,24 @@ impl App {
         }
     }
 
+    /// Concise CamelCase tag describing the current target and tuning (for EQ host preset names),
+    /// e.g. `"Natural"`, `"Warm-300Hz"`, or `"Studio-Tilt-1.0"`.
+    fn target_preset_tag(&self) -> String {
+        let o = &self.design_options;
+        let mut tag = o.target_preset.label().to_owned();
+        if (o.tilt_db_per_oct - o.target_preset.default_tilt()).abs() >= 0.05 {
+            tag.push_str(&format!("-Tilt{:.2}", o.tilt_db_per_oct));
+        }
+        if let Some(hz) = o.high_limit_hz {
+            tag.push_str(&format!("-{hz:.0}Hz"));
+        }
+        tag
+    }
+
+    fn method_preset_tag(&self, method: CorrectionMethod) -> String {
+        format!("{}-{}", method.preset_tag(), self.target_preset_tag())
+    }
+
     /// Loads the highlighted row (loudness-matched, including `Raw`) into the EQ host temporarily
     /// for live A/B listening, or stops listening if already live on that exact row.
     fn audition_highlighted(&mut self) {
@@ -897,10 +915,13 @@ impl App {
                     channels: [Vec::new(), Vec::new()],
                     fir: None,
                 },
-                "CoSo-Try-raw".to_owned(),
+                "CoSo-Listen-Raw".to_owned(),
             )
         } else if let Some((method, design, _)) = self.compare.designs.get(cursor - 1) {
-            (design.eq.clone(), format!("CoSo-Try-{}", method.slug()))
+            (
+                design.eq.clone(),
+                format!("CoSo-Listen-{}", method.preset_tag()),
+            )
         } else {
             return;
         };
@@ -938,10 +959,13 @@ impl App {
                     channels: [Vec::new(), Vec::new()],
                     fir: None,
                 },
-                "CoSo-Try-raw".to_owned(),
+                "CoSo-Listen-Raw".to_owned(),
             )
         } else if let Some((method, design, _)) = self.compare.designs.get(row - 1) {
-            (design.eq.clone(), format!("CoSo-Try-{}", method.slug()))
+            (
+                design.eq.clone(),
+                format!("CoSo-Listen-{}", method.preset_tag()),
+            )
         } else {
             return;
         };
@@ -1018,7 +1042,7 @@ impl App {
                 return;
             }
         };
-        let name = format!("CoSo-Bench-{}", method.slug());
+        let name = format!("CoSo-Verify-{}", method.preset_tag());
         match self.system.load_temporary_eq(&eq, &name, &parent) {
             Ok(applied) => {
                 if let Some(q) = &mut self.compare.verify_queue {
@@ -1195,11 +1219,20 @@ impl App {
         self.write_summary_file();
         self.save_session_info();
 
-        match self.system.apply_eq(&primary_design.eq, &parent, &sink) {
+        let primary_tag = self.method_preset_tag(primary_method);
+        match self
+            .system
+            .apply_eq(&primary_design.eq, &primary_tag, &parent, &sink)
+        {
             Ok(applied) => {
+                // Keep secondary presets on the same sequence+date prefix as the primary.
+                let prefix = applied
+                    .preset_name
+                    .strip_suffix(&format!("-{primary_tag}"))
+                    .unwrap_or(&applied.preset_name);
                 let mut extras = Vec::new();
                 for (method, design) in picks.iter().skip(1) {
-                    let extra_name = format!("{}-{}", applied.preset_name, method.slug());
+                    let extra_name = format!("{prefix}-{}", self.method_preset_tag(*method));
                     match self.system.save_named_preset(&design.eq, &extra_name) {
                         Ok(_) => extras.push(extra_name),
                         Err(e) => {
@@ -1244,8 +1277,8 @@ impl App {
     }
 
     /// Exports all 5 loudness-matched methods into `<session>/methods/<slug>/`, updates root
-    /// canonical files for the primary pick, and saves `CoSo-Cmp-<slug>` presets in the EQ host
-    /// if one is running (without changing autoload or active preset).
+    /// canonical files for the primary pick, and saves `CoSo-Compare-<Method>-<Target>` presets
+    /// in the EQ host if one is running (without changing autoload or active preset).
     fn export_all_methods(&mut self) {
         self.settle_compare_designs();
         if self.compare.designs.is_empty() {
@@ -1303,7 +1336,7 @@ impl App {
         if self.can_apply() {
             let mut names = Vec::with_capacity(all.len());
             for (method, design) in &all {
-                let name = format!("CoSo-Cmp-{}", method.slug());
+                let name = format!("CoSo-Compare-{}", self.method_preset_tag(*method));
                 match self.system.save_named_preset(&design.eq, &name) {
                     Ok(_) => names.push(name),
                     Err(e) => {
@@ -1438,13 +1471,20 @@ impl App {
                     .map(|n| n.to_string_lossy().into_owned())
             })
             .collect();
-        let available: Vec<CorrectionMethod> = CorrectionMethod::ALL
+        let available: Vec<(CorrectionMethod, &'static str)> = CorrectionMethod::ALL
             .iter()
             .copied()
-            .filter(|m| {
+            .filter_map(|m| {
                 let slug = m.slug();
-                names.contains(&format!("verify-{slug}-left-capture.wav"))
+                if names.contains(&format!("verify-{slug}-left-capture.wav"))
                     && names.contains(&format!("verify-{slug}-right-capture.wav"))
+                {
+                    return Some((m, slug));
+                }
+                let legacy_slug = m.legacy_slug()?;
+                (names.contains(&format!("verify-{legacy_slug}-left-capture.wav"))
+                    && names.contains(&format!("verify-{legacy_slug}-right-capture.wav")))
+                .then_some((m, legacy_slug))
             })
             .collect();
         if available.is_empty() {
@@ -1472,8 +1512,7 @@ impl App {
         self.compare.loading_saved = true;
         self.saved_verify_job = Some(crate::background::spawn(move || {
             let sweep = crate::dsp::sweep::Sweep::new(crate::dsp::sweep::SweepParams::default());
-            let decoded: Vec<_> = crate::background::map(available, |method| {
-                let slug = method.slug();
+            let decoded: Vec<_> = crate::background::map(available, |(method, slug)| {
                 let load_ch = |ch: &str| -> Option<SweepAnalysis> {
                     let rec = crate::session::read_wav(
                         &dir.join(format!("verify-{slug}-{ch}-capture.wav")),

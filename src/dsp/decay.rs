@@ -134,6 +134,57 @@ impl Waterfall {
         self.power[0].iter().copied().fold(0.0, f64::max)
     }
 
+    /// Median power of the initial (`0 ms`) slice between `lo_hz` and `hi_hz`.
+    #[must_use]
+    pub fn reference_power(&self, lo_hz: f64, hi_hz: f64) -> Option<f64> {
+        let mut vals: Vec<f64> = self
+            .freqs
+            .iter()
+            .zip(&self.power[0])
+            .filter(|&(&f, &p)| (lo_hz..=hi_hz).contains(&f) && p.is_finite() && p > 0.0)
+            .map(|(_, &p)| p)
+            .collect();
+        if vals.is_empty() {
+            return None;
+        }
+        vals.sort_by(f64::total_cmp);
+        Some(vals[vals.len() / 2])
+    }
+
+    /// Shared `0 dB` ceiling power for `active` waterfalls aligned to the `raw` baseline's
+    /// broadband (`150–450 Hz`) listening level.
+    ///
+    /// Normalising each EQ'd waterfall to its own [`Self::peak`] shifts the whole chart upward
+    /// by however many dB the EQ cut the tallest room peak, making the flat post-EQ room look
+    /// wider and longer than Raw. Anchoring to `raw`'s peak-to-median ratio keeps the non-modal
+    /// room at the exact same height while cancelled modal ridges visibly shrink.
+    #[must_use]
+    pub fn aligned_top(raw: &[Option<&Self>], active: &[Option<&Self>]) -> f64 {
+        let active_peak = active
+            .iter()
+            .flatten()
+            .map(|w| w.peak())
+            .fold(0.0, f64::max);
+        let raw_peak = raw.iter().flatten().map(|w| w.peak()).fold(0.0, f64::max);
+        if raw_peak <= 0.0 || active_peak <= 0.0 {
+            return active_peak;
+        }
+        let median_ref = |wfs: &[Option<&Self>]| -> Option<f64> {
+            let refs: Vec<f64> = wfs
+                .iter()
+                .flatten()
+                .filter_map(|w| w.reference_power(150.0, 450.0))
+                .collect();
+            (!refs.is_empty()).then(|| refs.iter().sum::<f64>() / refs.len() as f64)
+        };
+        match (median_ref(raw), median_ref(active)) {
+            (Some(r_ref), Some(a_ref)) if r_ref > 0.0 && a_ref > 0.0 => {
+                (a_ref * (raw_peak / r_ref)).max(active_peak)
+            }
+            _ => active_peak,
+        }
+    }
+
     /// Slice `k` in dB relative to the loudest point of the first slice.
     #[must_use]
     pub fn slice_db(&self, k: usize) -> Response {
@@ -311,5 +362,36 @@ mod tests {
         assert!(first > last + 10.0, "{first} → {last}");
         let avg = Waterfall::average(&[&w, &w]).expect("two");
         assert_eq!(avg, w);
+    }
+
+    #[test]
+    fn aligned_top_keeps_flat_band_level_when_peak_is_cut() {
+        let freqs = vec![40.0, 120.0, 200.0, 300.0, 400.0];
+        // Raw: huge +20 dB modal spike at 120 Hz, flat 0 dB elsewhere.
+        let raw = Waterfall {
+            freqs: freqs.clone(),
+            times_ms: vec![0.0],
+            power: vec![vec![1.0, 100.0, 1.0, 1.0, 1.0]],
+        };
+        // EQ'd: -4 dB preamp (power 0.4) and 120 Hz spike cut flat to match 200-400 Hz.
+        let eq = Waterfall {
+            freqs,
+            times_ms: vec![0.0],
+            power: vec![vec![0.4, 0.4, 0.4, 0.4, 0.4]],
+        };
+        let raw_top = raw.peak();
+        let eq_top = Waterfall::aligned_top(&[Some(&raw)], &[Some(&eq)]);
+        let raw_db = raw.slice_db_from(0, raw_top).db;
+        let eq_db = eq.slice_db_from(0, eq_top).db;
+        // Flat band (200-400 Hz) stays at the exact same level (-20 dB) despite -4 dB preamp
+        // and cutting the +20 dB spike, while the 120 Hz spike visibly drops by 20 dB!
+        assert!(
+            (raw_db[2] - eq_db[2]).abs() < 1e-6,
+            "{raw_db:?} vs {eq_db:?}"
+        );
+        assert!(
+            (raw_db[1] - eq_db[1] - 20.0).abs() < 1e-6,
+            "{raw_db:?} vs {eq_db:?}"
+        );
     }
 }

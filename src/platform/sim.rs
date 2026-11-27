@@ -162,14 +162,24 @@ impl System for SimSystem {
         Ok(Routing::Ok)
     }
 
-    fn apply_eq(&mut self, eq: &EqSet, backup_parent: &Path, sink: &Device) -> Result<Applied> {
+    fn apply_eq(
+        &mut self,
+        eq: &EqSet,
+        preset_tag: &str,
+        backup_parent: &Path,
+        sink: &Device,
+    ) -> Result<Applied> {
         if self.before_apply.is_none() {
             let eq = self.lock().eq.clone();
             self.before_apply = Some((eq, self.original_bypass.unwrap_or(self.bypass)));
         }
         self.lock().eq = Some(eq.clone());
         self.bypass = false;
-        let preset_name = "CorrectSound (simulated)".to_owned();
+        let preset_name = if preset_tag.is_empty() {
+            "CoSo-001-sim".to_owned()
+        } else {
+            format!("CoSo-001-sim-{preset_tag}")
+        };
         self.installed_eq = Some((preset_name.clone(), eq.clone()));
         let path = backup_parent.join("CorrectSound.json");
         crate::files::write(

@@ -11,7 +11,8 @@ use crate::eq::EqSet;
 use crate::eq::export::{easyeffects_convolver_preset, easyeffects_preset};
 use crate::platform::Applied;
 
-/// Installed presets are named `CoSo-<sequence>-<DDMMYYYY>`, e.g. `CoSo-007-13112026`.
+/// Installed presets are named `CoSo-<sequence>-<DDMMYYYY>-<tag>`, e.g.
+/// `CoSo-007-27112026-MixedPhaseFIR-Natural`.
 pub const PRESET_PREFIX: &str = "CoSo";
 
 /// EasyEffects' configuration directory (`$XDG_CONFIG_HOME/easyeffects`).
@@ -263,8 +264,9 @@ fn last_sequence<'a>(names: impl IntoIterator<Item = &'a str>) -> u32 {
         .unwrap_or(0)
 }
 
-/// The next preset name in `dir`: one more than the highest sequence there, and today's date.
-fn next_preset_path(dir: &Path, date: chrono::NaiveDate) -> (String, PathBuf) {
+/// The next preset name in `dir`: one more than the highest sequence there, today's date,
+/// and an optional descriptive tag (e.g. `MixedPhaseFIR-Natural`).
+fn next_preset_path(dir: &Path, date: chrono::NaiveDate, tag: &str) -> (String, PathBuf) {
     let names: Vec<String> = fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -272,7 +274,12 @@ fn next_preset_path(dir: &Path, date: chrono::NaiveDate) -> (String, PathBuf) {
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
     let seq = last_sequence(names.iter().map(|n| n.trim_end_matches(".json"))) + 1;
-    let name = format!("{PRESET_PREFIX}-{seq:03}-{}", date.format("%d%m%Y"));
+    let base = format!("{PRESET_PREFIX}-{seq:03}-{}", date.format("%d%m%Y"));
+    let name = if tag.is_empty() {
+        base
+    } else {
+        format!("{base}-{tag}")
+    };
     let path = dir.join(format!("{name}.json"));
     (name, path)
 }
@@ -385,6 +392,7 @@ fn ensure_backup_dir(backup_parent: &Path) -> Result<PathBuf> {
 /// Fails if the backup or preset cannot be written, or EasyEffects rejects the preset.
 pub fn apply(
     eq: &EqSet,
+    preset_tag: &str,
     backup_parent: &Path,
     autoload: Option<&AutoloadTarget>,
     existing_autoload: Option<&AutoloadBackup>,
@@ -392,7 +400,7 @@ pub fn apply(
     let backup_dir = ensure_backup_dir(backup_parent)?;
     let dir = data_dir().join("output");
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let (name, _path) = next_preset_path(&dir, chrono::Local::now().date_naive());
+    let (name, _path) = next_preset_path(&dir, chrono::Local::now().date_naive(), preset_tag);
     let path = write_named_preset(eq, &name)?;
     reload_preset(&name)?;
     let (autoload, file) = match autoload {
@@ -460,11 +468,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("correctsound-presets-{}", std::process::id()));
         fs::create_dir_all(&dir).expect("temp dir");
         let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 3).expect("valid date");
-        let (name, path) = next_preset_path(&dir, date);
-        assert_eq!(name, "CoSo-001-03112026");
+        let (name, path) = next_preset_path(&dir, date, "MixedPhaseFIR-Natural");
+        assert_eq!(name, "CoSo-001-03112026-MixedPhaseFIR-Natural");
         fs::write(&path, "{}").expect("write preset");
         fs::write(dir.join("CoSo-041-01012026.json"), "{}").expect("write preset");
-        assert_eq!(next_preset_path(&dir, date).0, "CoSo-042-03112026");
+        assert_eq!(
+            next_preset_path(&dir, date, "TightPEQ-Natural").0,
+            "CoSo-042-03112026-TightPEQ-Natural"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -198,13 +198,20 @@ pub trait System: Send {
     /// Fails if the audio system cannot be queried.
     fn check_routing(&mut self, route: Route, sink: &Device) -> Result<Routing>;
 
-    /// Backs up the EQ host's settings into `backup_parent`, installs the EQ, loads it,
-    /// and makes the host load it automatically for `sink` where it can.
+    /// Backs up the EQ host's settings into `backup_parent`, installs the EQ (using the
+    /// descriptive `preset_tag`, e.g. `"MixedPhaseFIR-Natural"`, in the preset name when
+    /// non-empty), loads it, and makes the host load it automatically for `sink` where it can.
     ///
     /// # Errors
     ///
     /// Fails if there is no EQ host, or the backup or the EQ cannot be written or loaded.
-    fn apply_eq(&mut self, eq: &EqSet, backup_parent: &Path, sink: &Device) -> Result<Applied>;
+    fn apply_eq(
+        &mut self,
+        eq: &EqSet,
+        preset_tag: &str,
+        backup_parent: &Path,
+        sink: &Device,
+    ) -> Result<Applied>;
 
     /// Saves `eq` as a named preset inside the EQ host without loading it or touching
     /// autoload (used for exporting loudness-matched comparison presets).
@@ -328,7 +335,13 @@ impl System for Unsupported {
         unsupported()
     }
 
-    fn apply_eq(&mut self, _eq: &EqSet, _backup_parent: &Path, _sink: &Device) -> Result<Applied> {
+    fn apply_eq(
+        &mut self,
+        _eq: &EqSet,
+        _preset_tag: &str,
+        _backup_parent: &Path,
+        _sink: &Device,
+    ) -> Result<Applied> {
         unsupported()
     }
 

@@ -167,11 +167,21 @@ fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
     {
         let st = sim.lock().expect("lock");
         assert_eq!(st.saved_presets.len(), CorrectionMethod::ALL.len());
+        assert!(
+            st.saved_presets
+                .iter()
+                .any(|(name, _)| name == "CoSo-Compare-GentlePEQ-Natural"),
+            "expected descriptive exported preset name, got {:?}",
+            st.saved_presets
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>()
+        );
         assert!(st.eq.is_none());
     }
 
     // Verify just ONE highlighted method (`v`) first: upgrades only that row!
-    press(&mut app, KeyCode::Char('1')); // Classic PEQ
+    press(&mut app, KeyCode::Char('1')); // Gentle PEQ
     assert_eq!(
         app.compare.highlighted_method(),
         Some(CorrectionMethod::Classic)
@@ -290,17 +300,22 @@ fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
     );
     press(&mut app, KeyCode::Tab);
 
-    // Move to Raw, toggle Decay view, toggle back.
+    // Move to Raw, toggle Decay view, check aligned scale on a verified method, toggle back.
     press(&mut app, KeyCode::Char('0'));
     let raw_screen = render(&app);
     assert!(raw_screen.contains("Raw (no EQ)"), "{raw_screen}");
     press(&mut app, KeyCode::Char('d'));
     let decay_screen = render(&app);
     assert!(decay_screen.contains("bass decay"), "{decay_screen}");
+    press(&mut app, KeyCode::Down);
+    let eq_decay_screen = render(&app);
+    assert!(
+        eq_decay_screen.contains("same scale as raw"),
+        "expected verified decay waterfall to match raw level:\n{eq_decay_screen}"
+    );
     press(&mut app, KeyCode::Char('d'));
 
-    // Move to first method, audition live (`l`), verify EQ host loaded it, toggle off with `l`.
-    press(&mut app, KeyCode::Down);
+    // Audition the highlighted first method live (`l`), verify EQ host loaded it, toggle off with `l`.
     press(&mut app, KeyCode::Char('l'));
     assert!(sim.lock().expect("lock").eq.is_some());
     assert!(render(&app).contains("live"));
@@ -316,10 +331,23 @@ fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
     press(&mut app, KeyCode::Char(' '));
     press(&mut app, KeyCode::Char('a'));
     assert!(app.compare.error.is_none(), "{:?}", app.compare.error);
-    assert!(app.compare.applied().is_some(), "primary pick installed");
+    let applied_name = app
+        .compare
+        .applied()
+        .expect("primary pick installed")
+        .preset_name
+        .clone();
     assert!(
-        !app.compare.extra_installed.is_empty(),
-        "secondary pick must also be saved in EQ host"
+        applied_name.contains("TightPEQ-Natural"),
+        "expected descriptive installed preset name, got {applied_name}"
+    );
+    assert!(
+        app.compare
+            .extra_installed
+            .iter()
+            .any(|n| n.contains("GentlePEQ-Natural")),
+        "expected descriptive secondary preset name, got {:?}",
+        app.compare.extra_installed
     );
 
     // Reviewing that saved session opens directly on Compare and reloads all verified captures.

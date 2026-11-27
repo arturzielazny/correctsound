@@ -50,7 +50,7 @@ impl CorrectionMethod {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Classic => "Classic PEQ",
+            Self::Classic => "Gentle PEQ",
             Self::TightPeq => "Tight PEQ",
             Self::TwoRegimePeq => "Two-Regime PEQ",
             Self::MinPhaseFir => "Min-phase FIR",
@@ -58,11 +58,11 @@ impl CorrectionMethod {
         }
     }
 
-    /// Lowercase ASCII identifier for CLI flags, file names and preset names.
+    /// Lowercase ASCII identifier for CLI flags and file/folder names.
     #[must_use]
     pub const fn slug(self) -> &'static str {
         match self {
-            Self::Classic => "classic",
+            Self::Classic => "gentle-peq",
             Self::TightPeq => "tight-peq",
             Self::TwoRegimePeq => "two-regime",
             Self::MinPhaseFir => "min-fir",
@@ -70,13 +70,34 @@ impl CorrectionMethod {
         }
     }
 
+    /// Earlier slug accepted when reloading saved captures from older sessions.
+    #[must_use]
+    pub const fn legacy_slug(self) -> Option<&'static str> {
+        match self {
+            Self::Classic => Some("classic"),
+            _ => None,
+        }
+    }
+
+    /// Readable CamelCase identifier used in EQ host preset names (no spaces or slashes).
+    #[must_use]
+    pub const fn preset_tag(self) -> &'static str {
+        match self {
+            Self::Classic => "GentlePEQ",
+            Self::TightPeq => "TightPEQ",
+            Self::TwoRegimePeq => "TwoRegimePEQ",
+            Self::MinPhaseFir => "MinPhaseFIR",
+            Self::MixedPhaseFir => "MixedPhaseFIR",
+        }
+    }
+
     /// One-line plain description of how this method works.
     #[must_use]
     pub const fn summary(self) -> &'static str {
         match self {
-            Self::Classic => "Original peaking-bell PEQ (Q ≤ 10, cuts to −12 dB, up to 16 bands).",
+            Self::Classic => "Mild peaking-bell PEQ (Q ≤ 10, cuts to −12 dB, up to 16 bands).",
             Self::TightPeq => {
-                "Peaking-bell PEQ with paired CV, cuts to −24 dB, bass Q ≤ 20, up to 20 bands."
+                "Deep peaking-bell PEQ with paired CV (Q ≤ 20, cuts to −24 dB, up to 20 bands)."
             }
             Self::TwoRegimePeq => {
                 "1.05 s bass + FDW direct sound, shared treble shelf, min-phase dip mask & bass all-pass."
@@ -122,6 +143,9 @@ impl FromStr for CorrectionMethod {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let norm = s.trim().to_ascii_lowercase().replace('_', "-");
+        if matches!(norm.as_str(), "classic" | "gentle") {
+            return Ok(Self::Classic);
+        }
         for &m in Self::ALL {
             if m.slug() == norm {
                 return Ok(m);
@@ -175,7 +199,21 @@ mod tests {
         for &m in CorrectionMethod::ALL {
             assert_eq!(m.slug().parse::<CorrectionMethod>().expect("parse"), m);
             assert_eq!(m.to_string(), m.slug());
+            assert!(
+                !m.preset_tag().is_empty()
+                    && m.preset_tag().bytes().all(|b| b.is_ascii_alphanumeric()),
+                "preset tag {:?} should be alphanumeric",
+                m.preset_tag()
+            );
         }
+        assert_eq!(
+            "classic".parse::<CorrectionMethod>().expect("legacy alias"),
+            CorrectionMethod::Classic
+        );
+        assert_eq!(
+            "gentle".parse::<CorrectionMethod>().expect("short alias"),
+            CorrectionMethod::Classic
+        );
         assert!("does-not-exist".parse::<CorrectionMethod>().is_err());
     }
 
