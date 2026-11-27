@@ -136,7 +136,7 @@ fn main() {
     shots.take(&app, "5-measured");
 
     press(&mut app, KeyCode::Enter);
-    assert_eq!(app.step, Step::Result);
+    assert_eq!(app.step, Step::Compare);
     shots.take(&app, "6-result");
     press(&mut app, KeyCode::Char('c'));
     shots.take(&app, "6b-curiosities");
@@ -158,10 +158,11 @@ fn main() {
     shots.take(&app, "6e-info-technical");
     press(&mut app, KeyCode::Esc);
 
-    press(&mut app, KeyCode::Enter);
     press(&mut app, KeyCode::Char('a'));
     press(&mut app, KeyCode::Char('v'));
-    tick_until(&mut app, |a| a.save.verify().is_some());
+    tick_until(&mut app, |a| {
+        a.compare.any_verified(a.design_options.tuning_key()) && !a.compare.verifying()
+    });
     shots.take(&app, "7-saved-verified");
     let _ = std::fs::remove_dir_all(root);
 }

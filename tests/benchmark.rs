@@ -1,10 +1,13 @@
-//! End-to-end test of method cycling, loudness-matched preset export, and multi-method
-//! verification benchmarking on the Save screen against the simulator.
+//! End-to-end tests of the unified Step 4 (`Compare`) screen: immediate predicted 5-method
+//! comparison, single-method (`v`) and full (`b`) mic verification, incremental cancel (`s`),
+//! option-keyed verification cache (`p`/`P`), live A/B audition (`l`), multi-preset install
+//! (`Space` + `a`), multi-method file & preset export (`e`), responsive layouts (`80×24` to
+//! `360×68`), and `correctsound review` reload.
 
 use std::time::{Duration, Instant};
 
 use correctsound::app::keys::{KeyCode, KeyEvent, KeyModifiers};
-use correctsound::app::{App, BenchmarkState, LevelPhase, Options, Step};
+use correctsound::app::{App, LevelPhase, Options, Step};
 use correctsound::audio::sim::SimConfig;
 use correctsound::eq::CorrectionMethod;
 use correctsound::ui::graphics::Graphics;
@@ -22,15 +25,15 @@ fn tick_until(app: &mut App, what: &str, timeout: Duration, done: impl Fn(&App) 
             start.elapsed() < timeout,
             "timed out waiting for {what}: {app:?} {:?} {:?}",
             app.message,
-            app.save.error
+            app.compare.error
         );
         app.tick();
         std::thread::sleep(Duration::from_millis(10));
     }
 }
 
-fn render(app: &App) -> String {
-    let mut terminal = Terminal::new(TestBackend::new(140, 45)).expect("test backend");
+fn render_size(app: &App, cols: u16, rows: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(cols, rows)).expect("test backend");
     terminal
         .draw(|f| correctsound::ui::draw(f, app, &mut Graphics::text_only()))
         .expect("draw");
@@ -46,11 +49,20 @@ fn render(app: &App) -> String {
     out
 }
 
-#[test]
-fn save_screen_exports_presets_and_benchmarks_all_methods() {
+fn render(app: &App) -> String {
+    render_size(app, 150, 44)
+}
+
+fn init_test_root() {
+    // All tests in this binary share one process-wide test root (set_root uses OnceLock),
+    // so never delete it while sibling tests may still be running.
     let root = std::env::temp_dir().join(format!("correctsound-bench-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    correctsound::paths::set_root(root.clone());
+    correctsound::paths::set_root(root);
+}
+
+#[test]
+fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
+    init_test_root();
 
     let sim_config = SimConfig {
         speed: 40.0,
@@ -62,7 +74,7 @@ fn save_screen_exports_presets_and_benchmarks_all_methods() {
         ..Options::default()
     });
 
-    // Setup -> Level -> Measure -> Result -> Save.
+    // Setup -> Level -> Measure -> Compare (4-step wizard).
     press(&mut app, KeyCode::Enter);
     tick_until(&mut app, "level suggestion", Duration::from_secs(10), |a| {
         a.step == Step::Level
@@ -84,36 +96,73 @@ fn save_screen_exports_presets_and_benchmarks_all_methods() {
         a.measure.have_both()
     });
     press(&mut app, KeyCode::Enter);
-    assert_eq!(app.step, Step::Result);
+    assert_eq!(app.step, Step::Compare);
 
-    // Cycle method on Result screen and go to Save.
-    press(&mut app, KeyCode::Char('m'));
-    tick_until(&mut app, "method redesign", Duration::from_secs(10), |a| {
-        !a.designing()
-    });
-    assert_eq!(app.design_options.method, CorrectionMethod::TightPeq);
-    press(&mut app, KeyCode::Enter);
-    assert_eq!(app.step, Step::Save);
-
-    // Export loudness-matched presets for all methods without touching autoload; key must
-    // return immediately while designs run in the background.
-    let t_p = Instant::now();
-    press(&mut app, KeyCode::Char('p'));
+    // All 5 methods are immediately designed & loudness-matched on entry, showing predicted
+    // metrics and rich Step-4 details (EQ curves + filter table + Tune controls).
+    assert_eq!(app.compare.designs.len(), CorrectionMethod::ALL.len());
+    let start_method = app
+        .compare
+        .highlighted_method()
+        .expect("cursor starts on recommended 0 ms method");
     assert!(
-        t_p.elapsed() < Duration::from_millis(50),
-        "p key blocked the UI thread for {:?}",
-        t_p.elapsed()
+        app.compare
+            .design_for(start_method)
+            .expect("design")
+            .eq
+            .latency_ms()
+            < 1.0,
+        "initial recommended row must be 0 ms latency, got {start_method}"
     );
-    tick_until(&mut app, "preset export", Duration::from_secs(15), |a| {
-        !a.batch_designing() && !a.save.exported_presets.is_empty()
-    });
+    let pred_screen = render(&app);
+    assert!(
+        pred_screen.contains("Recommended:")
+            && pred_screen.contains("Details & Tune")
+            && pred_screen.contains("equalizer, dB")
+            && pred_screen.contains('▒'),
+        "expected predicted bars + Details & Tune + EQ curve immediately:\n{pred_screen}"
+    );
+
+    // Compact 80×24 terminal renders cleanly and cycles d through Response -> EQ -> Decay -> Details.
+    let small_resp = render_size(&app, 80, 24);
+    assert!(
+        small_resp.contains("Compare") && small_resp.contains("Raw (no EQ)"),
+        "{small_resp}"
+    );
+    press(&mut app, KeyCode::Char('d')); // EqOnly
+    let small_eq = render_size(&app, 80, 24);
+    assert!(small_eq.contains("equalizer"), "{small_eq}");
+    press(&mut app, KeyCode::Char('d')); // Decay (honest unverified note)
+    let small_decay = render_size(&app, 80, 24);
+    assert!(
+        small_decay.contains("No post-EQ decay measurement"),
+        "{small_decay}"
+    );
+    press(&mut app, KeyCode::Char('d')); // Details
+    let small_det = render_size(&app, 80, 24);
+    assert!(
+        small_det.contains("Details & Tune") && small_det.contains("Target"),
+        "{small_det}"
+    );
+    press(&mut app, KeyCode::Char('d')); // back to ResponseEq
+    let _ = render(&app); // restore wide layout flag
+
+    // Export all 5 loudness-matched methods to disk + EQ host presets with `e` (keeps autoload untouched).
+    press(&mut app, KeyCode::Char('e'));
+    assert!(app.compare.error.is_none(), "{:?}", app.compare.error);
     assert_eq!(
-        app.save.exported_presets.len(),
-        CorrectionMethod::ALL.len(),
-        "{:?}",
-        app.save.error
+        app.compare.exported_presets.len(),
+        CorrectionMethod::ALL.len()
     );
-    assert!(app.save.applied().is_none());
+    let methods_dir = app.compare.exported_dir.clone().expect("methods dir");
+    for &m in CorrectionMethod::ALL {
+        assert!(
+            methods_dir.join(m.slug()).join("report.txt").exists(),
+            "missing exported report for {}",
+            m.slug()
+        );
+    }
+    assert!(app.compare.applied().is_none());
     let sim = app.sim_state().expect("sim state");
     {
         let st = sim.lock().expect("lock");
@@ -121,77 +170,113 @@ fn save_screen_exports_presets_and_benchmarks_all_methods() {
         assert!(st.eq.is_none());
     }
 
-    // Run full multi-method verification benchmark through the simulator; key must return
-    // immediately while designs run in the background.
+    // Verify just ONE highlighted method (`v`) first: upgrades only that row!
+    press(&mut app, KeyCode::Char('1')); // Classic PEQ
+    assert_eq!(
+        app.compare.highlighted_method(),
+        Some(CorrectionMethod::Classic)
+    );
+    press(&mut app, KeyCode::Char('v'));
+    tick_until(&mut app, "single verify", Duration::from_secs(20), |a| {
+        !a.compare.verifying()
+    });
+    let key = app.design_options.tuning_key();
+    assert_eq!(app.compare.verified_count(key), 1);
+    assert!(
+        app.compare
+            .verified_for(CorrectionMethod::Classic, key)
+            .is_some()
+    );
+    assert!(
+        sim.lock().expect("lock").eq.is_none(),
+        "single verify without an installed preset must restore EQ host"
+    );
+
+    // Changing target preset `p` keeps the cached check for Natural without wiping it; pressing
+    // `P` back to Natural restores it immediately with zero re-sweeping!
+    press(&mut app, KeyCode::Char('p'));
+    tick_until(&mut app, "warm redesign", Duration::from_secs(10), |a| {
+        !a.designing()
+    });
+    let warm_key = app.design_options.tuning_key();
+    assert_eq!(app.compare.verified_count(warm_key), 0);
+    assert!(
+        app.compare
+            .has_earlier_verify(CorrectionMethod::Classic, warm_key)
+    );
+    assert!(render(&app).contains("pred (old ✔)"));
+    press(&mut app, KeyCode::Char('P'));
+    tick_until(&mut app, "natural redesign", Duration::from_secs(10), |a| {
+        !a.designing()
+    });
+    assert_eq!(
+        app.compare.verified_count(app.design_options.tuning_key()),
+        1
+    );
+
+    // Now run `b` to verify the remaining 4 unverified methods (skipping already-verified Classic!).
     let t_b = Instant::now();
     press(&mut app, KeyCode::Char('b'));
     assert!(
         t_b.elapsed() < Duration::from_millis(50),
-        "b key blocked the UI thread for {:?}",
+        "b key blocked UI thread for {:?}",
         t_b.elapsed()
     );
-    tick_until(&mut app, "benchmark start", Duration::from_secs(15), |a| {
-        a.save.benchmark.is_running()
-    });
-    tick_until(&mut app, "benchmark all", Duration::from_secs(60), |a| {
-        matches!(a.save.benchmark, BenchmarkState::Done { .. })
-    });
-    assert!(app.save.error.is_none(), "{:?}", app.save.error);
+    assert_eq!(
+        app.compare
+            .verify_queue
+            .as_ref()
+            .expect("queue")
+            .methods
+            .len(),
+        CorrectionMethod::ALL.len() - 1
+    );
+    tick_until(
+        &mut app,
+        "verify remaining 4",
+        Duration::from_secs(60),
+        |a| !a.compare.verifying(),
+    );
+    assert!(app.compare.error.is_none(), "{:?}", app.compare.error);
+    assert_eq!(
+        app.compare.verified_count(app.design_options.tuning_key()),
+        CorrectionMethod::ALL.len()
+    );
     assert!(
         sim.lock().expect("lock").eq.is_none(),
         "benchmark without an installed preset must restore the EQ host to empty"
     );
 
-    let BenchmarkState::Done {
-        raw,
-        entries,
-        summary_path,
-        ..
-    } = &app.save.benchmark
-    else {
-        panic!("expected finished benchmark");
-    };
-    assert_eq!(entries.len(), CorrectionMethod::ALL.len());
-    assert!(
-        raw.mono_lr_db.is_some(),
-        "Position 1 simultaneous L+R sweep should score raw Mono L+R"
-    );
-    for e in entries {
+    let raw = app.compare.raw.as_ref().expect("raw score");
+    assert!(raw.mono_lr_db.is_some());
+    for &m in CorrectionMethod::ALL {
+        let v = app
+            .compare
+            .verified_for(m, app.design_options.tuning_key())
+            .expect("verified entry");
         assert!(
-            e.score.rms_target_db[0] < raw.rms_target_db[0],
+            v.score.rms_target_db[0] < raw.rms_target_db[0],
             "{}: L RMS {:.2} did not improve over raw {:.2}",
-            e.score.label,
-            e.score.rms_target_db[0],
+            v.score.label,
+            v.score.rms_target_db[0],
             raw.rms_target_db[0]
         );
-        assert!(
-            e.score.mono_lr_db.is_some() && e.verify_both.is_some(),
-            "{}: expected simultaneous L+R verification score & capture",
-            e.score.label
-        );
+        assert!(v.score.mono_lr_db.is_some() && v.verify_both.is_some());
     }
-    let summary_path = summary_path.as_ref().expect("summary file saved");
+    let summary_path = app
+        .compare
+        .summary_path
+        .as_ref()
+        .expect("summary file saved");
     let text = std::fs::read_to_string(summary_path).expect("read summary");
-    assert!(
-        text.contains("Mono L+R"),
-        "missing Mono L+R column:\n{text}"
-    );
+    assert!(text.contains("Mono L+R"), "missing Mono L+R:\n{text}");
     for &m in CorrectionMethod::ALL {
-        assert!(
-            text.contains(m.label()),
-            "missing {} in:\n{text}",
-            m.label()
-        );
+        assert!(text.contains(m.label()), "missing {}:\n{text}", m.label());
     }
     let screen = render(&app);
-    assert!(screen.contains("Benchmark complete"), "{screen}");
     assert!(
-        screen.contains("Mono L+R"),
-        "expected Mono L+R column:\n{screen}"
-    );
-    assert!(
-        screen.contains('█'),
-        "expected visual score bars:\n{screen}"
+        screen.contains("Mono L+R") && screen.contains('█'),
+        "expected solid verified bars and Mono L+R:\n{screen}"
     );
 
     // Cycle Tab through Both -> Left -> Right -> L+R (summed mono) -> Both.
@@ -205,11 +290,8 @@ fn save_screen_exports_presets_and_benchmarks_all_methods() {
     );
     press(&mut app, KeyCode::Tab);
 
-    // Interactive Compare navigation: move to Raw, toggle Decay view, toggle back, live audition,
-    // stop audition cleanly, then pick 2 methods with Space and install both with `a`.
-    for _ in 0..=CorrectionMethod::ALL.len() {
-        press(&mut app, KeyCode::Up);
-    }
+    // Move to Raw, toggle Decay view, toggle back.
+    press(&mut app, KeyCode::Char('0'));
     let raw_screen = render(&app);
     assert!(raw_screen.contains("Raw (no EQ)"), "{raw_screen}");
     press(&mut app, KeyCode::Char('d'));
@@ -217,107 +299,69 @@ fn save_screen_exports_presets_and_benchmarks_all_methods() {
     assert!(decay_screen.contains("bass decay"), "{decay_screen}");
     press(&mut app, KeyCode::Char('d'));
 
-    // Move to first method, audition live (`l`), verify EQ host loaded it, then stop (`u`).
+    // Move to first method, audition live (`l`), verify EQ host loaded it, toggle off with `l`.
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Char('l'));
-    assert!(
-        sim.lock().expect("lock").eq.is_some(),
-        "live audition `l` must load preset into EQ host"
-    );
-    let live_screen = render(&app);
-    assert!(live_screen.contains("live"), "{live_screen}");
-    press(&mut app, KeyCode::Char('u'));
+    assert!(sim.lock().expect("lock").eq.is_some());
+    assert!(render(&app).contains("live"));
+    press(&mut app, KeyCode::Char('l'));
     assert!(
         sim.lock().expect("lock").eq.is_none(),
-        "stopping audition with `u` must restore EQ host"
+        "second l press on same row must stop live listening"
     );
 
-    // Ensure two methods are picked with Space, then install both with `a`.
-    let need_toggle_first = match &app.save.benchmark {
-        BenchmarkState::Done { selected, .. } => !selected[0],
-        _ => false,
-    };
-    if need_toggle_first {
-        press(&mut app, KeyCode::Char(' '));
-    }
+    // Pick 2 methods with Space, then install both with `a`.
+    press(&mut app, KeyCode::Char(' '));
     press(&mut app, KeyCode::Down);
-    let need_toggle_second = match &app.save.benchmark {
-        BenchmarkState::Done { selected, .. } => !selected[1],
-        _ => false,
-    };
-    if need_toggle_second {
-        press(&mut app, KeyCode::Char(' '));
-    }
+    press(&mut app, KeyCode::Char(' '));
     press(&mut app, KeyCode::Char('a'));
-    assert!(app.save.error.is_none(), "{:?}", app.save.error);
-    assert!(app.save.applied().is_some(), "primary pick installed");
+    assert!(app.compare.error.is_none(), "{:?}", app.compare.error);
+    assert!(app.compare.applied().is_some(), "primary pick installed");
     assert!(
-        !app.save.extra_installed.is_empty(),
+        !app.compare.extra_installed.is_empty(),
         "secondary pick must also be saved in EQ host"
     );
 
-    // Reviewing that saved session must automatically reload all saved benchmark captures so
-    // the user can inspect and compare them without re-measuring.
+    // Reviewing that saved session opens directly on Compare and reloads all verified captures.
     let session_dir = app.session_dir().expect("session dir");
     let mut reviewed = App::new(Options {
         simulate: true,
         review: Some(session_dir),
         ..Options::default()
     });
+    assert_eq!(reviewed.step, Step::Compare);
     tick_until(
         &mut reviewed,
-        "saved benchmark reload on review",
+        "saved verification reload on review",
         Duration::from_secs(20),
-        |a| a.save.benchmark.is_done(),
-    );
-    press(&mut reviewed, KeyCode::Enter);
-    assert_eq!(reviewed.step, Step::Save);
-    let BenchmarkState::Done {
-        raw: reloaded_raw,
-        entries: reloaded,
-        ..
-    } = &reviewed.save.benchmark
-    else {
-        panic!("expected reloaded benchmark preserved on entering Save");
-    };
-    assert_eq!(reloaded.len(), CorrectionMethod::ALL.len());
-    assert!(
-        reloaded_raw.mono_lr_db.is_some(),
-        "review must reload both-1-capture.wav for raw Mono L+R"
+        |a| {
+            !a.compare.loading_saved
+                && a.compare.verified_count(a.design_options.tuning_key())
+                    == CorrectionMethod::ALL.len()
+        },
     );
     assert!(
-        reloaded
-            .iter()
-            .all(|e| e.score.mono_lr_db.is_some() && e.verify_both.is_some()),
-        "review must reload verify-<slug>-both-capture.wav"
+        reviewed
+            .compare
+            .raw
+            .as_ref()
+            .and_then(|r| r.mono_lr_db)
+            .is_some()
     );
     let reviewed_screen = render(&reviewed);
-    assert!(
-        reviewed_screen.contains("Benchmark complete"),
-        "{reviewed_screen}"
-    );
+    assert!(reviewed_screen.contains("REVIEW") && reviewed_screen.contains('█'));
 
-    // Starting a benchmark while a preset is installed and aborting mid-run with `s` must restore
-    // the installed preset rather than leaving a temporary benchmark preset loaded.
-    let installed_name = app.save.applied().expect("applied").preset_name.clone();
-    let installed_eq = sim
-        .lock()
-        .expect("lock")
-        .eq
-        .clone()
-        .expect("installed eq active");
-    press(&mut app, KeyCode::Char('b'));
-    tick_until(
-        &mut app,
-        "second benchmark start",
-        Duration::from_secs(15),
-        |a| a.save.benchmark.is_running(),
-    );
+    // Re-verifying with `B` while a preset is installed and aborting mid-run with `s` restores
+    // the installed preset AND preserves completed verified rows.
+    let installed_name = app.compare.applied().expect("applied").preset_name.clone();
+    let installed_eq = sim.lock().expect("lock").eq.clone().expect("installed eq");
+    press(&mut app, KeyCode::Char('B'));
+    assert!(app.compare.verifying());
     press(&mut app, KeyCode::Char('s'));
-    assert!(!app.save.benchmark.is_running());
-    assert!(app.save.error.is_none(), "{:?}", app.save.error);
+    assert!(!app.compare.verifying());
+    assert!(app.compare.error.is_none(), "{:?}", app.compare.error);
     assert_eq!(
-        app.save.applied().expect("still applied").preset_name,
+        app.compare.applied().expect("still applied").preset_name,
         installed_name
     );
     let restored_eq = sim.lock().expect("lock").eq.clone().expect("restored eq");
@@ -326,5 +370,79 @@ fn save_screen_exports_presets_and_benchmarks_all_methods() {
         restored_eq.channels[0].len(),
         installed_eq.channels[0].len()
     );
-    let _ = std::fs::remove_dir_all(root);
+    assert_eq!(
+        app.compare.verified_count(app.design_options.tuning_key()),
+        CorrectionMethod::ALL.len(),
+        "stopping re-verification must not discard completed verified entries"
+    );
+}
+
+#[test]
+fn enter_guard_warns_before_quitting_uninstalled_and_no_host_degrades_to_export() {
+    init_test_root();
+
+    let mut app = App::new(Options {
+        simulate: true,
+        sim_config: Some(SimConfig {
+            speed: 40.0,
+            ..SimConfig::default()
+        }),
+        ..Options::default()
+    });
+    press(&mut app, KeyCode::Enter);
+    tick_until(&mut app, "level suggestion", Duration::from_secs(10), |a| {
+        a.step == Step::Level
+            && a.level.phase == LevelPhase::Listening
+            && a.level.suggestion.is_some()
+    });
+    press(&mut app, KeyCode::Enter);
+    tick_until(&mut app, "left heard", Duration::from_secs(10), |a| {
+        a.level.phase == LevelPhase::Playing && a.level.heard[0].is_some()
+    });
+    press(&mut app, KeyCode::Tab);
+    tick_until(&mut app, "right heard", Duration::from_secs(10), |a| {
+        a.level.heard[1].is_some()
+    });
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Enter);
+    tick_until(&mut app, "measure both", Duration::from_secs(20), |a| {
+        a.measure.have_both()
+    });
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.step, Step::Compare);
+
+    // With an EQ host running and nothing installed yet, the first Enter warns rather than
+    // quitting silently; a second Enter confirms quitting.
+    press(&mut app, KeyCode::Enter);
+    assert!(!app.quit);
+    assert!(
+        app.message
+            .as_deref()
+            .is_some_and(|m| m.contains("No EQ installed yet"))
+    );
+
+    // Simulate a platform with no EQ host (macOS / Windows / Linux without EasyEffects).
+    app.devices.as_mut().expect("devices").eq_host = None;
+    assert!(!app.can_apply());
+    let screen = render(&app);
+    assert!(
+        screen.contains("no EQ host running") && screen.contains("e export all"),
+        "{screen}"
+    );
+    // `a`, `l`, `v`, `b` fail gracefully with plain-English messages instead of panicking.
+    for key in ['a', 'l', 'v', 'b'] {
+        press(&mut app, KeyCode::Char(key));
+        assert!(app.message.is_some(), "expected helpful message for {key}");
+    }
+    // `e` exports all 5 methods cleanly to disk even without an EQ host.
+    press(&mut app, KeyCode::Char('e'));
+    assert!(app.compare.error.is_none(), "{:?}", app.compare.error);
+    assert!(app.compare.exported_presets.is_empty());
+    let dir = app.compare.exported_dir.as_ref().expect("exported dir");
+    for &m in CorrectionMethod::ALL {
+        assert!(dir.join(m.slug()).join("report.txt").exists());
+    }
+    // Enter quits cleanly on the first press with no EQ host.
+    press(&mut app, KeyCode::Enter);
+    assert!(app.quit);
 }

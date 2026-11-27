@@ -173,7 +173,7 @@ fn the_window_draws_at_once() {
         review: Some(session),
         ..Options::default()
     });
-    assert_eq!(app.step, Step::Result);
+    assert_eq!(app.step, Step::Compare);
     settle(&mut app);
     let (took, fresh) = window.frame(&app, "result");
     assert!(fresh);

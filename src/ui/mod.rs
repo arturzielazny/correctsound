@@ -2,6 +2,7 @@
 
 pub mod bignum;
 pub mod cells;
+mod compare;
 mod decay;
 pub mod graphics;
 pub mod info;
@@ -10,9 +11,7 @@ mod measure;
 mod placement;
 pub mod plot;
 pub mod raster;
-mod result;
-pub mod room;
-mod save;
+mod room;
 mod setup;
 pub mod theme;
 #[cfg(feature = "window")]
@@ -49,8 +48,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App, gfx: &mut Graphics) {
         Step::Setup => setup::setup(frame, body, app),
         Step::Level => level::level(frame, body, app),
         Step::Measure => measure::measure(frame, body, app, gfx),
-        Step::Result => result::result(frame, body, app, gfx),
-        Step::Save => save::save(frame, body, app, gfx),
+        Step::Compare => compare::compare(frame, body, app, gfx),
     }
     draw_footer(frame, footer, app);
 }
@@ -239,38 +237,21 @@ fn step_hints(app: &App) -> &'static str {
                 "Enter measure   p placement   Esc back   q quit"
             }
         }
-        Step::Result if app.reviewing() && app.save.benchmark.is_done() => {
-            "Tab ch   m method   p target   t/T tilt   h limit   Enter/b compare   q quit"
+        Step::Compare if app.measure.running() || app.compare.verifying() => {
+            "s stop   ↑/↓ inspect   Tab ch/L+R   d view"
         }
-        Step::Result if app.reviewing() && app.design_options.method.is_fir() => {
-            "Tab ch   m method   p target   t/T tilt   h limit   d defaults   Enter save   q quit"
+        Step::Compare if app.can_apply() && app.compare.audition_applied.is_some() => {
+            "↑/↓ row   l switch/stop   u stop   a install   v verify   b all 5   d view   Tab ch/L+R   p/t/h/f tune   Enter/q done"
         }
-        Step::Result if app.reviewing() => {
-            "Tab ch   m method   p target   t/T tilt   h limit   f/F filters   d defaults   Enter save   q quit"
+        Step::Compare if app.can_apply() && app.compare.applied().is_some() => {
+            "↑/↓ row   Space pick   l listen   v verify   b all 5   a install   u roll back   e export   d view   Tab ch/L+R   p/t/h/f tune   Enter/q keep"
         }
-        Step::Result if app.design_options.method.is_fir() => {
-            "Tab ch   m method   p target   t/T tilt   h limit   b compare   Enter save   Esc back"
+        Step::Compare if app.can_apply() => {
+            "↑/↓ row   Space pick   l listen   v verify   b all 5   a install   e export   d view   Tab ch/L+R   p/t/h/f tune   Enter/q done"
         }
-        Step::Result => {
-            "Tab ch   m method   p target   t/T tilt   h limit   f/F filters   b compare   Enter save   Esc back"
+        Step::Compare => {
+            "↑/↓ row   Space pick   e export all   d view   Tab ch/L+R   p/t/h/f tune   x defaults   Enter/q done"
         }
-        Step::Save if app.measure.running() || app.batch_designing() => "s stop",
-        Step::Save if app.save.benchmark.is_done() && app.save.applied().is_some() => {
-            "↑/↓ inspect   Space pick   d curve/decay   l listen   a install   Tab ch/L+R   u roll back   Esc back   Enter/q done"
-        }
-        Step::Save if app.save.benchmark.is_done() && app.save.audition_applied.is_some() => {
-            "↑/↓ inspect   Space pick   d curve/decay   l listen   a install   Tab ch/L+R   u stop   Esc back   Enter/q done"
-        }
-        Step::Save if app.save.benchmark.is_done() => {
-            "↑/↓ inspect   Space pick   d curve/decay   l listen   a install   Tab ch/L+R   Esc back   Enter/q done"
-        }
-        Step::Save if app.save.applied().is_some() => {
-            "v verify   b benchmark   p presets   u roll back   Tab ch   Enter/q keep   Esc back"
-        }
-        Step::Save if app.can_apply() => {
-            "a install   p presets   b benchmark   Tab ch   Enter/q quit   Esc back"
-        }
-        Step::Save => "Tab channels   Enter/q quit   Esc back",
     }
 }
 

@@ -431,7 +431,7 @@ impl App {
         match code {
             KeyCode::Char('p') => self.open_placement(),
             KeyCode::Tab => self.show_next_channels(),
-            KeyCode::Enter if have_both => self.go(Step::Result),
+            KeyCode::Enter if have_both => self.go(Step::Compare),
             KeyCode::Enter | KeyCode::Char('m') => self.start_sweeps(Purpose::Measure),
             KeyCode::Char('a') if have_both => {
                 // The simulated mic moves to its next position, as the person would.
@@ -447,15 +447,12 @@ impl App {
                 self.measure.clear();
                 self.design = None;
                 self.design_job = None;
+                self.saved_verify_job = None;
                 self.curiosities.clear();
                 self.room_job = None;
                 self.room.invalidate_measurement();
                 self.room_stale = false;
-                self.save.written.clear();
-                self.save.error = None;
-                if let super::InstallState::Installed { verify, .. } = &mut self.save.install {
-                    *verify = None;
-                }
+                self.compare = super::CompareState::default();
                 self.message = Some("Measurements cleared.".into());
             }
             _ => {}
@@ -480,10 +477,7 @@ impl App {
                 }
                 None => vec![SweepTarget::Left, SweepTarget::Right],
             },
-            Purpose::Verify if self.save.benchmark.is_running() => {
-                vec![SweepTarget::Left, SweepTarget::Right, SweepTarget::Both]
-            }
-            Purpose::Verify => vec![SweepTarget::Left, SweepTarget::Right],
+            Purpose::Verify => vec![SweepTarget::Left, SweepTarget::Right, SweepTarget::Both],
         };
         self.measure.purpose = purpose;
         self.next_sweep();
@@ -535,7 +529,7 @@ impl App {
         let sink = self.sink().cloned();
         match self.measure.tick(self.system.as_mut(), sink.as_ref()) {
             Tick::Idle | Tick::Running => {}
-            Tick::Failed => self.abort_benchmark_if_running(),
+            Tick::Failed => self.abort_verify_if_running(),
             Tick::Captured(target, recording) => self.sweep_done(target, &recording),
         }
     }
@@ -543,9 +537,8 @@ impl App {
     pub(super) fn sweep_done(&mut self, target: SweepTarget, recording: &[f32]) {
         let purpose = self.measure.purpose;
         let bench_slug = self
-            .save
-            .benchmark
-            .current()
+            .compare
+            .verifying_current()
             .map(|(_, _, m)| m.slug().to_owned());
         let position = target
             .channel()
@@ -596,11 +589,7 @@ impl App {
                 }
                 if self.measure.queue.is_empty() {
                     if purpose == Purpose::Verify {
-                        if self.save.benchmark.is_running() {
-                            self.finish_benchmark_step();
-                        } else {
-                            self.finish_verify();
-                        }
+                        self.finish_verify_step();
                     }
                 } else {
                     self.next_sweep();
@@ -609,7 +598,7 @@ impl App {
             Err(issue) => {
                 self.measure.issue = Some(format!("{} channel: {issue}", target.name()));
                 self.measure.queue.clear();
-                self.abort_benchmark_if_running();
+                self.abort_verify_if_running();
             }
         }
     }
@@ -633,6 +622,7 @@ impl App {
             needed_spl: self.level.room_noise.map(|_| self.level.target_spl),
             room_noise_spl: self.level.room_noise.map(|n| n.to_vec()),
             room: self.room.setup().filter(|_| !self.room.showing_guess()),
+            design_options: Some(self.design_options),
         };
         let result = self.session().and_then(|s| s.save_info(&info));
         if let Err(e) = result {
@@ -695,7 +685,7 @@ mod tests {
         app.measure.accept(Channel::Left, a.clone(), &cal, scale);
         app.measure.accept(Channel::Right, a, &cal, scale);
         let gen_before = app.measure.generation;
-        app.redesign();
+        app.enter_compare();
         assert!(app.design.is_some());
         assert!(!app.curiosities.is_empty());
         app.room.set_guesses(

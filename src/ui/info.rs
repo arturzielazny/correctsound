@@ -59,18 +59,13 @@ fn simple_lines() -> Vec<Line<'static>> {
            away, and averaging keeps what is common to all of them.",
         ),
         p(
-            "4 Result: the measurement is compared with a target: even, gently sloping down \
-           towards the treble, the balance a good speaker has in a real room. The app finds \
-           filters that bring the measurement closer to it, and chooses how many by checking \
-           which ones keep helping at mic positions they were not fitted to.",
-        ),
-        p(
-            "5 Save: writes the files, loads them into the EQ program as a preset (it also loads \
-           automatically from then on), and can play the sweeps again through it to verify the \
-           result. With several mic positions, put the mic back at the first one first: the \
-           comparison is made for that spot, since one spot differs from their average. Then \
-           keep it, or roll the EQ program back to how it was (u); the preset stays in its \
-           list.",
+            "4 Compare: designs all five loudness-matched room-correction methods side by side \
+           against a target curve (Studio, Natural or Warm), showing each method's frequency \
+           response, equalizer curve and individual filters. Move through them with ↑/↓, tweak \
+           the target (p), tilt (t/T), high limit (h) or filter count (f/F), listen live (l, \
+           loudness-matched including Raw), verify one method (v) or all five (b) through the EQ \
+           program with the mic, then install your pick(s) (Space + a) or export all five to \
+           disk (e). You can roll the EQ program back to how it was at any time (u).",
         ),
         gap(),
         h("Placement and room treatment (p on the measure step)"),

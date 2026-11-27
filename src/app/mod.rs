@@ -2,13 +2,12 @@
 //!
 //! Nothing here touches the terminal; [`crate::ui`] renders an [`App`].
 
+pub mod compare;
 pub mod keys;
 pub mod level;
 pub mod measure;
 pub mod placement;
-mod result;
 pub mod room;
-mod save;
 mod setup;
 
 use std::path::PathBuf;
@@ -20,6 +19,7 @@ use anyhow::{Result, anyhow};
 use keys::{KeyCode, KeyEvent, KeyModifiers};
 use web_time::Instant;
 
+pub use compare::{CompareChart, CompareState, VerifiedEntry, VerifyQueue};
 pub use level::{LevelPhase, LevelState};
 pub use measure::{MeasureState, Purpose, SweepTarget};
 pub use placement::PlacementState;
@@ -75,18 +75,12 @@ pub enum Step {
     Setup,
     Level,
     Measure,
-    Result,
-    Save,
+    /// Unified multi-method comparison, target tuning, live A/B listening, verification, and save.
+    Compare,
 }
 
 impl Step {
-    pub const ALL: [Self; 5] = [
-        Self::Setup,
-        Self::Level,
-        Self::Measure,
-        Self::Result,
-        Self::Save,
-    ];
+    pub const ALL: [Self; 4] = [Self::Setup, Self::Level, Self::Measure, Self::Compare];
 
     #[must_use]
     pub fn title(self) -> &'static str {
@@ -94,8 +88,7 @@ impl Step {
             Self::Setup => "Setup",
             Self::Level => "Level",
             Self::Measure => "Measure",
-            Self::Result => "Result",
-            Self::Save => "Save",
+            Self::Compare => "Compare",
         }
     }
 
@@ -140,200 +133,20 @@ impl CalStatus {
     }
 }
 
-/// Whether the EQ is installed in the EQ host, verified, or rolled back.
+/// Whether the EQ is installed in the EQ host, or rolled back.
 #[derive(Debug, Clone, Default)]
 pub enum InstallState {
     #[default]
     NotInstalled,
     Installed {
         applied: Applied,
-        /// Verified against predicted, per channel.
-        verify: Option<[VerifyResult; 2]>,
+        /// Primary method installed (if known).
+        method: Option<crate::eq::CorrectionMethod>,
+        /// Tuning configuration that was installed (to flag if options changed afterward).
+        options_key: Option<crate::eq::target::TuningKey>,
     },
     /// What rolling the EQ host back did (the EQ is no longer applied).
     RolledBack(String),
-}
-
-/// Which chart is shown below the benchmark leaderboard on the Save/Compare screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CompareChart {
-    #[default]
-    Response,
-    Decay,
-}
-
-/// One measured correction method in a completed benchmark (live or reloaded on `review`).
-#[derive(Debug, Clone)]
-pub struct BenchmarkEntry {
-    pub method: crate::eq::CorrectionMethod,
-    pub score: crate::eq::compare::MethodScore,
-    pub design: Design,
-    /// Calibrated verification responses (`[left, right]`) measured through the EQ host.
-    pub verify: [crate::analysis::Responses; 2],
-    /// Full verification sweep analyses (`[left, right]`), carrying post-EQ bass waterfalls.
-    pub analyses: [crate::dsp::sweep::SweepAnalysis; 2],
-    /// Simultaneous `L+R` verification sweep and calibrated response, when captured.
-    pub verify_both: Option<(crate::dsp::sweep::SweepAnalysis, crate::analysis::Responses)>,
-}
-
-/// Progress of a multi-method live verification benchmark on the Save screen.
-#[derive(Debug, Clone, Default)]
-pub enum BenchmarkState {
-    #[default]
-    Idle,
-    /// Analysing saved `verify-<method>-*-capture.wav` recordings in the background on `review`.
-    LoadingSaved,
-    Running {
-        queue: Vec<(crate::eq::CorrectionMethod, Design)>,
-        index: usize,
-        entries: Vec<BenchmarkEntry>,
-        /// Preset installed before the benchmark started (if any), to reload when finished.
-        restore_applied: Option<Applied>,
-        /// Handle returned by the temporary load, used for rollback when no preset was installed.
-        temp_applied: Option<Applied>,
-    },
-    Done {
-        raw: crate::eq::compare::MethodScore,
-        /// Flat preamp (dB) that loudness-matches Raw (no EQ) to the benchmark presets.
-        raw_preamp_db: f64,
-        entries: Vec<BenchmarkEntry>,
-        summary_path: Option<PathBuf>,
-        /// Highlighted leaderboard row: `0` = Raw (no EQ), `1..=entries.len()` = `entries[cursor - 1]`.
-        cursor: usize,
-        /// Checked presets to install (`selected[i]` corresponds to `entries[i]`).
-        selected: Vec<bool>,
-        /// Currently auditioned row in the EQ host (`l` key), if any (`0` = Raw, `1..` = method).
-        auditioning: Option<usize>,
-        /// Active chart below the leaderboard (`d` toggles Response ↔ Decay).
-        chart: CompareChart,
-        /// When true, the Compare chart shows the real measured summed `L+R` mono sweep (`Tab`).
-        mono_lr_view: bool,
-    },
-}
-
-impl BenchmarkState {
-    /// True while the multi-method verification benchmark is actively sweeping.
-    #[must_use]
-    pub fn is_running(&self) -> bool {
-        matches!(self, Self::Running { .. })
-    }
-
-    /// True while saved benchmark captures are being loaded in the background.
-    #[must_use]
-    pub fn is_loading(&self) -> bool {
-        matches!(self, Self::LoadingSaved)
-    }
-
-    /// True when completed benchmark results are available for interactive comparison.
-    #[must_use]
-    pub fn is_done(&self) -> bool {
-        matches!(self, Self::Done { .. })
-    }
-
-    /// Currently active `(index_1_based, total, method)` when running.
-    #[must_use]
-    pub fn current(&self) -> Option<(usize, usize, crate::eq::CorrectionMethod)> {
-        match self {
-            Self::Running { queue, index, .. } => queue
-                .get(*index)
-                .map(|(m, _)| (*index + 1, queue.len(), *m)),
-            _ => None,
-        }
-    }
-
-    /// Highlighted benchmark entry when [`Self::Done`] and cursor is on a method row (`>= 1`).
-    #[must_use]
-    pub fn highlighted_entry(&self) -> Option<&BenchmarkEntry> {
-        match self {
-            Self::Done {
-                entries, cursor, ..
-            } if *cursor >= 1 => entries.get(*cursor - 1),
-            _ => None,
-        }
-    }
-}
-
-/// What a background all-methods design job on the Save screen will do once finished.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum BatchKind {
-    ExportPresets,
-    Benchmark,
-}
-
-type BatchDesignJob = Receiver<(u64, Vec<(crate::eq::CorrectionMethod, Design)>)>;
-
-/// Completed background reload of saved benchmark captures from a reviewed session.
-pub(super) struct LoadedBenchmark {
-    pub generation: u64,
-    pub raw: crate::eq::compare::MethodScore,
-    pub raw_preamp_db: f64,
-    pub entries: Vec<BenchmarkEntry>,
-    pub summary_path: Option<PathBuf>,
-}
-
-/// Save & apply progress.
-#[derive(Debug, Clone, Default)]
-pub struct SaveState {
-    /// Measurement generation these outputs and benchmark results belong to.
-    pub generation: u64,
-    pub written: Vec<PathBuf>,
-    pub error: Option<String>,
-    pub install: InstallState,
-    /// Additional named presets installed alongside the primary autoload preset.
-    pub extra_installed: Vec<String>,
-    /// Temporary EQ host handle opened by live auditioning (`l`), restored if not installed.
-    pub audition_applied: Option<Applied>,
-    /// Names of loudness-matched comparison presets exported into the EQ host (`p`).
-    pub exported_presets: Vec<String>,
-    /// Multi-method live verification benchmark state (`b`).
-    pub benchmark: BenchmarkState,
-}
-
-impl SaveState {
-    /// Details of the currently installed EQ, if installed.
-    #[must_use]
-    pub fn applied(&self) -> Option<&Applied> {
-        match &self.install {
-            InstallState::Installed { applied, .. } => Some(applied),
-            _ => None,
-        }
-    }
-
-    /// Verification results for the currently installed EQ, if measured.
-    #[must_use]
-    pub fn verify(&self) -> Option<&[VerifyResult; 2]> {
-        match &self.install {
-            InstallState::Installed { verify, .. } => verify.as_ref(),
-            _ => None,
-        }
-    }
-
-    /// What rolling the EQ host back did, if rolled back.
-    #[must_use]
-    pub fn rolled_back(&self) -> Option<&str> {
-        match &self.install {
-            InstallState::RolledBack(done) => Some(done.as_str()),
-            _ => None,
-        }
-    }
-}
-
-/// How a verification sweep compares with the prediction in the corrected range,
-/// after removing the broadband offset (preamp and sink volume).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct VerifyResult {
-    /// RMS of the difference, dB.
-    pub rms_db: f64,
-    /// Largest difference (signed) and where.
-    pub worst_db: f64,
-    pub worst_hz: f64,
-}
-
-impl VerifyResult {
-    /// Above this RMS the EQ is not doing what was modelled.
-    pub const RMS_OK_DB: f64 = 2.0;
-    /// A single spot differing by more than this is worth mentioning.
-    pub const SPOT_NOTE_DB: f64 = 3.0;
 }
 
 /// Where the simulated speakers start, metres from the wall behind them, once the
@@ -393,16 +206,12 @@ pub struct App {
     pub design_options: DesignOptions,
     pub design: Option<Design>,
     /// Shared measurement snapshot for background design jobs, tagged by measurement generation.
-    design_snapshot: Option<(u64, Arc<result::DesignSnapshot>)>,
-    /// A design being worked out in the background after a key changed the options, tagged
-    /// with the measurement generation it was started from.
-    design_job: Option<Receiver<(u64, Design)>>,
-    /// All correction methods being designed in the background for `p` (preset export) or `b`
-    /// (benchmark), tagged with the measurement generation.
-    batch_job: Option<(BatchKind, BatchDesignJob)>,
-    /// Saved benchmark captures being analysed in the background when opening a reviewed session.
-    saved_benchmark_job: Option<Receiver<Option<LoadedBenchmark>>>,
-    /// Designs worked out so far (in the background or not).
+    design_snapshot: Option<(u64, Arc<compare::DesignSnapshot>)>,
+    /// Coalesced background 5-method redesign after a tuning key (`p/t/h/f/x`).
+    design_job: Option<Receiver<compare::CompareBatch>>,
+    /// Saved verification captures being analysed in the background when opening a reviewed session.
+    saved_verify_job: Option<Receiver<compare::LoadedVerifications>>,
+    /// Design batches worked out so far (in the background or synchronously).
     pub designs_run: usize,
     /// The room guessed in the background: the measurement generation and the guesses.
     room_job: Option<Receiver<(u64, Vec<crate::dsp::roommodel::Guess>)>>,
@@ -410,10 +219,10 @@ pub struct App {
     room_stale: bool,
     /// The speaker the room screen and the decay view show (0 left, 1 right).
     pub view_channel: usize,
-    /// The channels the response charts show (measure, result, save).
+    /// The channels the response charts show (measure and compare).
     pub shown: Shown,
 
-    pub save: SaveState,
+    pub compare: CompareState,
     session: Option<Session>,
 }
 
@@ -450,11 +259,11 @@ impl Shown {
 }
 
 impl Drop for App {
-    /// Stops any active benchmark sweep and restores the EQ host, and waits for an in-flight
+    /// Stops any active verification sweep and restores the EQ host, and waits for an in-flight
     /// bypass to finish so its undo step is registered before the system is restored.
     fn drop(&mut self) {
         self.measure.cancel();
-        self.abort_benchmark_if_running();
+        self.abort_verify_if_running();
         self.restore_audition_if_active();
         if let Some(job) = self.eq_bypass_job.take() {
             let _ = crate::background::wait(&job);
@@ -548,14 +357,13 @@ impl App {
             design: None,
             design_snapshot: None,
             design_job: None,
-            batch_job: None,
-            saved_benchmark_job: None,
+            saved_verify_job: None,
             designs_run: 0,
             room_job: None,
             room_stale: false,
             view_channel: 0,
             shown: Shown::Both,
-            save: SaveState::default(),
+            compare: CompareState::default(),
             session: None,
         };
         if app.options.simulate
@@ -670,12 +478,16 @@ impl App {
         self.room.load(self.room.yours.clone(), info.room);
         // The output it was measured on, for applying.
         self.options.sink = Some(info.sink.clone());
+        let has_saved_options = info.design_options.is_some();
+        if let Some(opts) = info.design_options {
+            self.design_options = opts;
+        }
         self.poll_devices();
         self.session = Some(session);
-        self.step = Step::Result;
-        self.redesign();
+        self.step = Step::Compare;
+        self.enter_compare();
         self.start_room_guess();
-        self.start_saved_benchmark_load(dir);
+        self.start_saved_verify_load(dir, has_saved_options);
         Ok(())
     }
 
@@ -748,10 +560,9 @@ impl App {
     fn leave_step(&mut self) {
         match self.step {
             Step::Level => self.level.stop(),
-            Step::Measure | Step::Save => {
+            Step::Measure | Step::Compare => {
                 self.measure.cancel();
-                self.batch_job = None;
-                self.abort_benchmark_if_running();
+                self.abort_verify_if_running();
                 self.restore_audition_if_active();
                 self.placement = None;
             }
@@ -769,12 +580,11 @@ impl App {
                     self.start_listening();
                 }
             }
-            Step::Result => {
-                self.redesign();
+            Step::Compare => {
+                self.enter_compare();
                 self.start_room_guess();
             }
-            Step::Save => self.write_outputs(),
-            _ => {}
+            Step::Measure => {}
         }
     }
 
@@ -799,7 +609,7 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             if matches!(key.code, KeyCode::Char('c' | 'C')) {
                 self.measure.cancel();
-                self.abort_benchmark_if_running();
+                self.abort_verify_if_running();
                 self.restore_audition_if_active();
                 self.quit = true;
             }
@@ -853,14 +663,28 @@ impl App {
             }
             KeyCode::Char('q') => {
                 self.measure.cancel();
-                self.abort_benchmark_if_running();
+                self.abort_verify_if_running();
                 self.restore_audition_if_active();
                 self.quit = true;
                 return;
             }
-            KeyCode::Esc if self.reviewing() && self.step == Step::Result => {
-                self.message =
-                    Some("Reviewing a saved session: nothing to measure. q quits.".into());
+            KeyCode::Esc if self.step == Step::Compare => {
+                if self.measure.running() || self.compare.verifying() {
+                    self.measure.cancel();
+                    self.abort_verify_if_running();
+                    self.message = Some("Verification stopped; completed checks kept.".into());
+                } else if self.compare.audition_applied.is_some() {
+                    self.restore_audition_if_active();
+                    self.message = Some(format!(
+                        "Stopped live listening; {} is back to how it was.",
+                        self.eq_host_name()
+                    ));
+                } else if self.reviewing() {
+                    self.message =
+                        Some("Reviewing a saved session: nothing to measure. q quits.".into());
+                } else {
+                    self.go(Step::Measure);
+                }
                 return;
             }
             KeyCode::Esc => {
@@ -876,8 +700,7 @@ impl App {
             Step::Setup => self.key_setup(key.code),
             Step::Level => self.key_level(key.code),
             Step::Measure => self.key_measure(key.code),
-            Step::Result => self.key_result(key.code),
-            Step::Save => self.key_save(key.code),
+            Step::Compare => self.key_compare(key.code),
         }
     }
 
@@ -942,8 +765,7 @@ impl App {
     pub fn tick(&mut self) {
         self.poll_eq_bypass();
         self.poll_design();
-        self.poll_batch_design();
-        self.poll_saved_benchmark();
+        self.poll_saved_verify();
         self.collect_room_guess(false);
         self.settle_room();
         match self.step {
@@ -961,8 +783,7 @@ impl App {
                 self.level.tick(scale, self.cal.as_ref());
             }
             Step::Measure if self.placement.is_some() => self.tick_placement(),
-            Step::Measure | Step::Save => self.tick_measure(),
-            _ => {}
+            Step::Measure | Step::Compare => self.tick_measure(),
         }
     }
 
@@ -976,15 +797,17 @@ impl App {
         crate::dsp::decay::Waterfall::average(&all)
     }
 
-    /// Waterfall to show in the Decay overlay (`w`): the highlighted benchmarked method's
-    /// post-EQ waterfall when inspecting Compare results on `Step::Save`, else the room's.
+    /// Waterfall to show in the Decay overlay (`w`): the highlighted verified method's post-EQ
+    /// waterfall on `Step::Compare`, else the raw room's.
     #[must_use]
     pub fn active_waterfall(
         &self,
         c: usize,
     ) -> Option<(Option<&'static str>, crate::dsp::decay::Waterfall)> {
-        if self.step == Step::Save
-            && let Some(entry) = self.save.benchmark.highlighted_entry()
+        if self.step == Step::Compare
+            && let Some(entry) = self
+                .compare
+                .highlighted_verified(self.design_options.tuning_key())
         {
             return Some((
                 Some(entry.method.label()),
@@ -1004,12 +827,14 @@ impl App {
         crate::dsp::modes::merge(&all)
     }
 
-    /// Room modes to show in the Decay overlay (`w`): the highlighted benchmarked method's
-    /// post-EQ modes when inspecting Compare results on `Step::Save`, else the raw room's.
+    /// Room modes to show in the Decay overlay (`w`): the highlighted verified method's post-EQ
+    /// modes on `Step::Compare`, else the raw room's.
     #[must_use]
     pub fn active_modes(&self, c: usize) -> Vec<crate::dsp::modes::Mode> {
-        if self.step == Step::Save
-            && let Some(entry) = self.save.benchmark.highlighted_entry()
+        if self.step == Step::Compare
+            && let Some(entry) = self
+                .compare
+                .highlighted_verified(self.design_options.tuning_key())
         {
             return entry.analyses[c].modes.clone();
         }
@@ -1028,20 +853,11 @@ impl App {
         all.get(all.len() / 2).copied()
     }
 
-    /// True while all correction methods are being designed in the background on the Save screen.
-    #[must_use]
-    pub fn batch_designing(&self) -> bool {
-        self.batch_job.is_some()
-    }
-
-    /// True while work runs in the background (a design, the room guess); the screen keeps
-    /// answering keys meanwhile.
+    /// True while work runs in the background (a design, saved verification load, the room
+    /// guess); the screen keeps answering keys meanwhile.
     #[must_use]
     pub fn working(&self) -> bool {
-        self.designing()
-            || self.batch_designing()
-            || self.saved_benchmark_job.is_some()
-            || self.room_job.is_some()
+        self.designing() || self.saved_verify_job.is_some() || self.room_job.is_some()
     }
 
     /// The simulator's state, when simulating: tests plug the mic in, add outputs or move
@@ -1109,6 +925,7 @@ mod tests {
             needed_spl: None,
             room_noise_spl: None,
             room: None,
+            design_options: None,
         };
         session.save_info(&info).expect("info");
 

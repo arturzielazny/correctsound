@@ -165,7 +165,7 @@ fn reviewing_answers_at_once() {
         ..Options::default()
     });
     within("open a review", ms(t), REVIEW_MS);
-    assert_eq!(app.step, Step::Result);
+    assert_eq!(app.step, Step::Compare);
     within(
         "its background work (room guess)",
         settle(&mut app),

@@ -215,7 +215,7 @@ fn the_room_screen_finds_the_simulated_room() {
 
     // The room screen guesses the room from the measurement alone.
     press(&mut app, KeyCode::Enter);
-    assert_eq!(app.step, Step::Result);
+    assert_eq!(app.step, Step::Compare);
     press(&mut app, KeyCode::Char('r'));
     assert_eq!(app.overlay, Some(Overlay::Room));
     let best = app.room.guesses.first().expect("a guess").setup;
@@ -244,6 +244,9 @@ fn the_room_screen_finds_the_simulated_room() {
     press(&mut app, KeyCode::Esc);
     for (cols, rows) in [(80, 24), (150, 44), (320, 62)] {
         let screen = render(&app, cols, rows);
-        assert!(screen.contains("Tilt"), "{cols}×{rows}:\n{screen}");
+        assert!(screen.contains("Compare"), "{cols}×{rows}:\n{screen}");
+        if cols >= 115 && rows >= 28 {
+            assert!(screen.contains("Tilt"), "{cols}×{rows}:\n{screen}");
+        }
     }
 }

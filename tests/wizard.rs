@@ -348,7 +348,13 @@ fn full_wizard_on_simulator() {
     assert_eq!(app.shown, Shown::Both);
 
     press(&mut app, KeyCode::Enter);
-    assert_eq!(app.step, Step::Result);
+    assert_eq!(app.step, Step::Compare);
+    assert_eq!(
+        app.compare.designs.len(),
+        correctsound::eq::CorrectionMethod::ALL.len()
+    );
+    // Highlight Classic PEQ (`1`) to verify PEQ filter count and CV auto-selection.
+    press(&mut app, KeyCode::Char('1'));
     let design = app.design.clone().expect("designed");
     assert!(!design.channels[0].filters.is_empty());
     // Two positions: the filter count is cross-validated between them.
@@ -356,7 +362,7 @@ fn full_wizard_on_simulator() {
         design.channels[0].auto.as_ref().map(|a| a.method),
         Some(AutoMethod::CrossValidated { positions: 2 })
     );
-    // A key changes the options at once and the design follows in the background: the
+    // A key changes the options at once and the 5-method batch follows in the background: the
     // screen keeps answering keys. A quick run of presses is designed once at the end, not
     // once per press.
     let runs = app.designs_run;
@@ -398,17 +404,21 @@ fn full_wizard_on_simulator() {
         app.design.as_ref().expect("designed").options.max_filters,
         Some((expected_after_dec + 1).min(20))
     );
-    press(&mut app, KeyCode::Char('d'));
-    // Both channels side by side, then each alone with Tab.
+    // x resets tuning options back to defaults.
+    press(&mut app, KeyCode::Char('x'));
+    settle(&mut app);
+    assert_eq!(app.design_options.high_limit_hz, None);
+    assert_eq!(app.design_options.max_filters, None);
+    // Both channels side by side, then each alone with Tab (plus L+R mono).
     let screen = render(&app);
     assert!(
-        screen.contains("Left channel") && screen.contains("Right channel"),
+        screen.contains("Left —") && screen.contains("Right —"),
         "{screen}"
     );
     press(&mut app, KeyCode::Tab);
     let screen = render(&app);
     assert!(
-        screen.contains("Left channel") && !screen.contains("Right channel"),
+        screen.contains("Left —") && !screen.contains("Right —"),
         "{screen}"
     );
     press(&mut app, KeyCode::Tab);
@@ -416,7 +426,7 @@ fn full_wizard_on_simulator() {
     assert_eq!(app.view_channel, 1);
     let screen = render(&app);
     assert!(
-        screen.contains("Right channel") && !screen.contains("Left channel"),
+        screen.contains("Right —") && !screen.contains("Left —"),
         "{screen}"
     );
 
@@ -523,29 +533,25 @@ fn full_wizard_on_simulator() {
     press(&mut app, KeyCode::Esc);
     assert_eq!(app.step, Step::Measure);
     press(&mut app, KeyCode::Enter);
-    assert_eq!(app.step, Step::Result);
-
-    press(&mut app, KeyCode::Enter);
-    assert_eq!(app.step, Step::Save);
-    assert_eq!(app.save.written.len(), 4, "{:?}", app.save.error);
-    for p in &app.save.written {
+    assert_eq!(app.step, Step::Compare);
+    assert!(!app.compare.written.is_empty(), "{:?}", app.compare.error);
+    for p in &app.compare.written {
         assert!(p.exists(), "{}", p.display());
     }
-    // Tab here too, from the right channel alone back to both.
+    // Tab cycles from Right -> L+R mono -> Both.
     press(&mut app, KeyCode::Tab);
+    assert!(app.compare.mono_lr_view);
+    press(&mut app, KeyCode::Tab);
+    assert!(!app.compare.mono_lr_view);
     assert_eq!(app.shown, Shown::Both);
-    let left = std::fs::read_to_string(&app.save.written[0]).expect("left.txt");
-    assert!(left.starts_with("Preamp: "));
     let session = app.session_dir().expect("session");
     assert!(session.join("left-1-capture.wav").exists());
     assert!(session.join("session.toml").exists());
 
-    // The screen says what can be done: install, verify, then keep it or roll back.
+    // The Compare screen lets you install, verify, export, or roll back directly.
     let screen = render(&app);
     assert!(
-        screen.contains("a install")
-            && screen.contains("v verify")
-            && screen.contains("u roll back"),
+        screen.contains("a install") && screen.contains("v verify") && screen.contains("e export"),
         "{screen}"
     );
     let sim_eq = |app: &App| {
@@ -557,31 +563,36 @@ fn full_wizard_on_simulator() {
             .is_some()
     };
     assert!(!sim_eq(&app));
+    // Highlight Classic PEQ (`1`) so APO left.txt is written, then install (`a`) and verify (`v`).
+    press(&mut app, KeyCode::Char('1'));
     press(&mut app, KeyCode::Char('a'));
-    assert!(app.save.applied().is_some(), "{:?}", app.save.error);
+    assert!(app.compare.applied().is_some(), "{:?}", app.compare.error);
     assert!(sim_eq(&app));
-    assert!(render(&app).contains("put the mic back where the first measurement was"));
+    let left = std::fs::read_to_string(session.join("left.txt")).expect("left.txt");
+    assert!(left.starts_with("Preamp: "));
     press(&mut app, KeyCode::Char('v'));
     tick_until(&mut app, "verification", Duration::from_secs(20), |a| {
-        a.save.verify().is_some()
+        a.compare
+            .highlighted_verified(a.design_options.tuning_key())
+            .is_some()
+            && !a.compare.verifying()
     });
-    // Verified at the first mic position (the screen asks for the mic there), against what
-    // the EQ predicts for that position: they match closely.
-    let v = app.save.verify().expect("verified");
-    assert!(
-        v.iter().all(|r| r.rms_db < 0.5 && r.worst_db.abs() < 2.0),
-        "verification {v:?}"
-    );
-    assert!(render(&app).contains("Verification"));
+    // Verified at the first mic position against what the EQ predicts: they match closely.
+    let v = app
+        .compare
+        .highlighted_verified(app.design_options.tuning_key())
+        .expect("verified");
+    let [ml, mr] = v.score.pred_match_db.expect("pred match");
+    assert!(ml < 0.6 && mr < 0.6, "verification match L={ml} R={mr}");
+    assert!(render(&app).contains("Mic match"));
 
     // Rolled back: the EQ host is as it was before, and the EQ can be installed again.
     press(&mut app, KeyCode::Char('u'));
-    assert!(app.save.applied().is_none(), "{:?}", app.save.error);
+    assert!(app.compare.applied().is_none(), "{:?}", app.compare.error);
     assert!(!sim_eq(&app));
-    assert!(app.save.verify().is_none());
     let screen = render(&app);
     assert!(
-        screen.contains("Rolled back") && screen.contains("installs it again"),
+        screen.contains("Rolled back") && screen.contains("a installs again"),
         "{screen}"
     );
     let summary = app.exit_summary().join("\n");
@@ -598,9 +609,9 @@ fn full_wizard_on_simulator() {
             .is_some_and(|m| m.contains("Nothing to roll back"))
     );
     press(&mut app, KeyCode::Char('a'));
-    assert!(app.save.applied().is_some(), "{:?}", app.save.error);
+    assert!(app.compare.applied().is_some(), "{:?}", app.compare.error);
     assert!(sim_eq(&app));
-    assert!(app.save.rolled_back().is_none());
+    assert!(app.compare.rolled_back().is_none());
     // On the way out it says the EQ stays installed, and where the measurement is.
     let summary = app.exit_summary();
     assert!(
@@ -639,7 +650,7 @@ fn full_wizard_on_simulator() {
         review: Some(session.clone()),
         ..Options::default()
     });
-    assert_eq!(review.step, Step::Result, "{:?}", review.message);
+    assert_eq!(review.step, Step::Compare, "{:?}", review.message);
     assert!(review.reviewing());
     let reviewed = review
         .design
@@ -654,7 +665,7 @@ fn full_wizard_on_simulator() {
     assert!(screen.contains("REVIEW"), "{screen}");
     // No way back into measuring.
     press(&mut review, KeyCode::Esc);
-    assert_eq!(review.step, Step::Result);
+    assert_eq!(review.step, Step::Compare);
     // The info and curiosities screens open and close.
     press(&mut review, KeyCode::Char('c'));
     assert!(render(&review).contains("Curiosities"));

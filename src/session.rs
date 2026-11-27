@@ -39,6 +39,9 @@ pub struct SessionInfo {
     /// The room and where the speakers and the seat were, when entered.
     #[serde(default)]
     pub room: Option<crate::dsp::roommodel::Setup>,
+    /// Target and tuning options last used in this session (restored on `review`).
+    #[serde(default)]
+    pub design_options: Option<crate::eq::target::DesignOptions>,
 }
 
 /// A session directory.
@@ -48,14 +51,21 @@ pub struct Session {
 }
 
 impl Session {
-    /// Creates `$XDG_DATA_HOME/correctsound/sessions/<timestamp>/`.
+    /// Creates `$XDG_DATA_HOME/correctsound/sessions/<timestamp>/` (appending a suffix if that
+    /// second already has a session directory).
     ///
     /// # Errors
     ///
     /// Fails if the directory cannot be created.
     pub fn create() -> Result<Self> {
+        let base = crate::paths::data_dir().join("sessions");
         let stamp = chrono::Local::now().format("%Y-%m-%d_%H%M%S").to_string();
-        let dir = crate::paths::data_dir().join("sessions").join(stamp);
+        let mut dir = base.join(&stamp);
+        let mut suffix = 1u32;
+        while fs::read_dir(&dir).is_ok() {
+            dir = base.join(format!("{stamp}-{suffix}"));
+            suffix += 1;
+        }
         fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         Ok(Self { dir })
     }

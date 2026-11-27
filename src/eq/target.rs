@@ -151,7 +151,28 @@ impl Default for DesignOptions {
     }
 }
 
+/// Hashable key for the shared tuning options (`TargetPreset`, `Tilt`, `High limit`,
+/// `Filters`), ignoring `method` so cached verification captures match across method rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TuningKey {
+    pub target_preset: TargetPreset,
+    pub tilt_hundredths: i32,
+    pub high_limit_hz_round: Option<u32>,
+    pub max_filters: Option<usize>,
+}
+
 impl DesignOptions {
+    /// Canonical key of the shared tuning parameters (excluding [`Self::method`]).
+    #[must_use]
+    pub fn tuning_key(&self) -> TuningKey {
+        TuningKey {
+            target_preset: self.target_preset,
+            tilt_hundredths: (self.tilt_db_per_oct * 100.0).round() as i32,
+            high_limit_hz_round: self.high_limit_hz.map(|h| h.round().max(0.0) as u32),
+            max_filters: self.max_filters,
+        }
+    }
+
     /// "auto" or the frequency, for display.
     #[must_use]
     pub fn high_limit_label(&self) -> String {

@@ -130,51 +130,104 @@ pub fn raw_loudness_match_preamp_db(
     ((delta.min(0.0)) * 100.0).round() / 100.0
 }
 
-/// Ranks benchmarked methods and returns `(best_overall_index, best_zero_latency_index)` into
-/// `scores`. Lower composite score wins: worst bass peak + bass RMS + L−R phase / mono L+R + decay.
+/// Ranks methods and returns `(best_overall_index, best_zero_latency_index)` into `scores`.
+/// When any methods have live mic verification (`measured == true`), only verified methods
+/// compete for the winners so unverified predictions cannot outrank measured results.
 #[must_use]
 pub fn pick_winners(scores: &[MethodScore]) -> (Option<usize>, Option<usize>) {
+    let any_verified = scores.iter().any(|s| s.measured);
     let rank = |s: &MethodScore| -> f64 {
         let peak = s.worst_peak_db[0].max(s.worst_peak_db[1]).max(0.0);
         let bass = 0.5 * (s.bass_rms_db[0] + s.bass_rms_db[1]);
+        if !s.measured {
+            return peak + 0.5 * bass;
+        }
         let decay = s.bass_decay_ms[0].max(s.bass_decay_ms[1]);
         let mono_penalty = s
             .mono_lr_db
             .map_or(0.0, |(med, _)| 0.6 * (3.0 - med).max(0.0));
         peak + 0.5 * bass + 0.03 * s.lr_bass_phase_deg + 0.004 * decay + mono_penalty
     };
+    let eligible = |s: &MethodScore| !any_verified || s.measured;
     let best_all = scores
         .iter()
         .enumerate()
+        .filter(|(_, s)| eligible(s))
         .min_by(|a, b| rank(a.1).total_cmp(&rank(b.1)))
         .map(|(i, _)| i);
     let best_zero = scores
         .iter()
         .enumerate()
-        .filter(|(_, s)| s.latency_ms < 1.0)
+        .filter(|(_, s)| eligible(s) && s.latency_ms < 1.0)
         .min_by(|a, b| rank(a.1).total_cmp(&rank(b.1)))
         .map(|(i, _)| i);
     (best_all, best_zero)
 }
 
-/// Measured effectiveness metrics for one correction method (or the uncorrected room).
+/// Plain-language starting recommendation: `(method_index_0_based, explanation)`.
+///
+/// Before mic verification, defaults to the best predicted `0 ms` method so users are never
+/// surprised by FIR lip-sync delay before testing; once verified, recommends the best verified
+/// method (and mentions the best `0 ms` option if the winner adds delay).
+#[must_use]
+pub fn recommendation(scores: &[MethodScore]) -> Option<(usize, String)> {
+    let (best_all, best_zero) = pick_winners(scores);
+    let any_verified = scores.iter().any(|s| s.measured);
+    let verified_count = scores.iter().filter(|s| s.measured).count();
+    if !any_verified {
+        let idx = best_zero.or(best_all)?;
+        let s = &scores[idx];
+        let text = if s.latency_ms < 1.0 {
+            format!(
+                "Recommended: {} — lowest predicted bass error with 0 ms delay",
+                s.label
+            )
+        } else {
+            format!("Recommended: {} — lowest predicted bass error", s.label)
+        };
+        return Some((idx, text));
+    }
+    let idx = best_all?;
+    let s = &scores[idx];
+    let scope = if verified_count == scores.len() {
+        "verified".to_owned()
+    } else {
+        format!("among {verified_count} verified")
+    };
+    let text = match best_zero {
+        Some(z) if z != idx && s.latency_ms >= 1.0 => format!(
+            "Recommended: {} ({scope}, {:.0} ms delay; 0 ms best: {})",
+            s.label, s.latency_ms, scores[z].label
+        ),
+        _ if s.latency_ms < 1.0 => {
+            format!("Recommended: {} — best {scope}, 0 ms delay", s.label)
+        }
+        _ => format!("Recommended: {} — best {scope}", s.label),
+    };
+    Some((idx, text))
+}
+
+/// Measured or predicted effectiveness metrics for one correction method (or the raw room).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MethodScore {
     /// Human label (`"Raw (no EQ)"` or [`CorrectionMethod::label`]).
     pub label: String,
     /// Optional method enum (`None` for the raw baseline).
     pub method: Option<CorrectionMethod>,
-    /// Measured RMS error vs target across each channel's corrected band, dB.
+    /// True when backed by a real mic measurement (`Raw` or live verified through the EQ host);
+    /// false when computed from the EQ's predicted response before mic verification.
+    pub measured: bool,
+    /// RMS error vs target across each channel's corrected band, dB.
     pub rms_target_db: [f64; 2],
-    /// Measured RMS error vs target in the modal bass band (60–250 Hz), dB.
+    /// RMS error vs target in the modal bass band (60–250 Hz), dB.
     pub bass_rms_db: [f64; 2],
     /// Worst positive peak above target in 30–300 Hz, dB.
     pub worst_peak_db: [f64; 2],
-    /// Shape RMS between verification measurement and predicted curve (`None` for raw).
+    /// Shape RMS between verification measurement and predicted curve (`None` when unverified/raw).
     pub pred_match_db: Option<[f64; 2]>,
-    /// Longest bass modal fade time (30–200 Hz, ms to drop 20 dB), per channel.
+    /// Longest bass modal fade time (30–200 Hz, ms to drop 20 dB), per channel (measured only).
     pub bass_decay_ms: [f64; 2],
-    /// Median `60–120 Hz` `|L − R|` FDW phase difference (degrees), direct-sound aligned.
+    /// Median `60–120 Hz` `|L − R|` FDW phase difference (degrees), measured only.
     pub lr_bass_phase_deg: f64,
     /// Real measured acoustic `L+R` mono summation gain (`60–150 Hz`) relative to incoherent
     /// power sum `0.5·(|H_L|² + |H_R|²)`: `(median_db, worst_db)` where `+3.0 dB` is ideal
@@ -222,6 +275,7 @@ pub fn evaluate_raw(
     MethodScore {
         label: "Raw (no EQ)".into(),
         method: None,
+        measured: true,
         rms_target_db,
         bass_rms_db,
         worst_peak_db,
@@ -232,6 +286,74 @@ pub fn evaluate_raw(
             .and_then(|b| mono_lr_summation_db(raw_analyses[0], raw_analyses[1], b)),
         latency_ms: 0.0,
         detail: "uncorrected".into(),
+    }
+}
+
+/// Predicts a method's Position-1 500 ms room metrics before live mic verification, using the
+/// exact same yardstick as [`evaluate_raw`] and [`evaluate_verified`]. Post-EQ decay and
+/// acoustic `L+R` summation stay unmeasured until verified with the mic.
+#[must_use]
+pub fn evaluate_predicted(
+    method: CorrectionMethod,
+    design: &Design,
+    measured: [&Responses; 2],
+) -> MethodScore {
+    let mut rms_target_db = [0.0; 2];
+    let mut bass_rms_db = [0.0; 2];
+    let mut worst_peak_db = [0.0; 2];
+    for c in 0..2 {
+        let t = &design.channels[c].target;
+        let first = measured[c].positions.first().unwrap_or(&measured[c].fit);
+        let eq_shape = design.eq.shape_db(c, &first.freqs);
+        let pred = Response {
+            freqs: first.freqs.clone(),
+            db: first
+                .db
+                .iter()
+                .zip(&eq_shape)
+                .map(|(m, e)| m + e + design.eq.trim_db[c])
+                .collect(),
+        };
+        let offset = level_offset(&pred, |f| t.db_at(f), |f| t.in_range(f));
+        rms_target_db[c] = band_rms(&pred, offset, |f| t.db_at(f), |f| t.in_range(f));
+        bass_rms_db[c] = band_rms(
+            &pred,
+            offset,
+            |f| t.db_at(f),
+            |f| (60.0..=250.0).contains(&f) && t.in_range(f),
+        );
+        worst_peak_db[c] = worst_peak(
+            &pred,
+            offset,
+            |f| t.db_at(f),
+            |f| (30.0..=300.0).contains(&f) && (t.in_range(f) || t.cut_only(f)),
+        );
+    }
+    MethodScore {
+        label: method.label().to_owned(),
+        method: Some(method),
+        measured: false,
+        rms_target_db,
+        bass_rms_db,
+        worst_peak_db,
+        pred_match_db: None,
+        bass_decay_ms: [0.0, 0.0],
+        lr_bass_phase_deg: 0.0,
+        mono_lr_db: None,
+        latency_ms: design.eq.latency_ms(),
+        detail: design_detail(design),
+    }
+}
+
+fn design_detail(design: &Design) -> String {
+    if let Some(fir) = &design.eq.fir {
+        format!("{} taps", fir.taps())
+    } else {
+        format!(
+            "{}/{} bands",
+            design.eq.channels[0].len(),
+            design.eq.channels[1].len()
+        )
     }
 }
 
@@ -298,19 +420,10 @@ pub fn evaluate_verified(
         bass_decay_ms[c] = worst_decay_ms(verified_analyses[c]);
     }
 
-    let detail = if let Some(fir) = &design.eq.fir {
-        format!("{} taps", fir.taps())
-    } else {
-        format!(
-            "{}/{} bands",
-            design.eq.channels[0].len(),
-            design.eq.channels[1].len()
-        )
-    };
-
     MethodScore {
         label: method.label().to_owned(),
         method: Some(method),
+        measured: true,
         rms_target_db,
         bass_rms_db,
         worst_peak_db,
@@ -320,7 +433,7 @@ pub fn evaluate_verified(
         mono_lr_db: verified_both
             .and_then(|b| mono_lr_summation_db(verified_analyses[0], verified_analyses[1], b)),
         latency_ms: design.eq.latency_ms(),
-        detail,
+        detail: design_detail(design),
     }
 }
 
@@ -340,9 +453,15 @@ pub fn format_decay_pair(decay_ms: [f64; 2]) -> String {
 /// Formats a plain-text / Markdown comparison summary table for `benchmark-summary.txt`.
 #[must_use]
 pub fn summary_text(raw: &MethodScore, scores: &[MethodScore]) -> String {
+    let any_verified = scores.iter().any(|r| r.measured);
     let mut s = String::new();
-    let _ = writeln!(s, "CorrectSound Multi-Method Verification Summary");
-    let _ = writeln!(s, "==============================================");
+    let heading = if any_verified {
+        "CorrectSound Multi-Method Verification Summary"
+    } else {
+        "CorrectSound Multi-Method Comparison Summary (Predicted)"
+    };
+    let _ = writeln!(s, "{heading}");
+    let _ = writeln!(s, "{}", "=".repeat(heading.len()));
     let _ = writeln!(
         s,
         "{:<16} | {:>11} | {:>11} | {:>11} | {:>9} | {:>11} | {:>11} | {:>7} | {:>7} | Filter",
@@ -360,16 +479,26 @@ pub fn summary_text(raw: &MethodScore, scores: &[MethodScore]) -> String {
     for row in std::iter::once(raw).chain(scores.iter()) {
         let pred = match row.pred_match_db {
             Some([l, r]) => format!("{l:4.1}/{r:4.1}"),
+            None if !row.measured => "  (pred) ".to_owned(),
             None => "   —     ".to_owned(),
         };
         let mono = match row.mono_lr_db {
             Some((med, min)) => format!("{med:+4.1}/{min:+5.1}"),
             None => "     —     ".to_owned(),
         };
-        let decay = format_decay_pair(row.bass_decay_ms);
+        let decay = if row.measured {
+            format_decay_pair(row.bass_decay_ms)
+        } else {
+            "—".to_owned()
+        };
+        let phase = if row.measured {
+            format!("{:>5.0}° ", row.lr_bass_phase_deg)
+        } else {
+            "   —   ".to_owned()
+        };
         let _ = writeln!(
             s,
-            "{:<16} | {:>4.1}/{:<4.1}dB | {:>4.1}/{:<4.1}dB | {:>+4.1}/{:<+4.1} | {:>9} | {:>11} | {:>11} | {:>5.0}°  | {:>5.1}ms | {}",
+            "{:<16} | {:>4.1}/{:<4.1}dB | {:>4.1}/{:<4.1}dB | {:>+4.1}/{:<+4.1} | {:>9} | {:>11} | {:>11} | {:>7} | {:>5.1}ms | {}",
             row.label,
             row.rms_target_db[0],
             row.rms_target_db[1],
@@ -380,7 +509,7 @@ pub fn summary_text(raw: &MethodScore, scores: &[MethodScore]) -> String {
             pred,
             decay,
             mono,
-            row.lr_bass_phase_deg,
+            phase,
             row.latency_ms,
             row.detail,
         );
@@ -634,25 +763,36 @@ mod tests {
 
     #[test]
     fn pick_winners_selects_best_overall_and_best_zero_latency() {
-        let make = |label: &str, peak: f64, bass: f64, ph: f64, lat: f64| MethodScore {
-            label: label.into(),
-            method: None,
-            rms_target_db: [2.0, 2.0],
-            bass_rms_db: [bass, bass],
-            worst_peak_db: [peak, peak],
-            pred_match_db: Some([0.8, 0.8]),
-            bass_decay_ms: [0.0, 0.0],
-            lr_bass_phase_deg: ph,
-            mono_lr_db: None,
-            latency_ms: lat,
-            detail: String::new(),
-        };
+        let make =
+            |label: &str, measured: bool, peak: f64, bass: f64, ph: f64, lat: f64| MethodScore {
+                label: label.into(),
+                method: None,
+                measured,
+                rms_target_db: [2.0, 2.0],
+                bass_rms_db: [bass, bass],
+                worst_peak_db: [peak, peak],
+                pred_match_db: measured.then_some([0.8, 0.8]),
+                bass_decay_ms: [0.0, 0.0],
+                lr_bass_phase_deg: ph,
+                mono_lr_db: None,
+                latency_ms: lat,
+                detail: String::new(),
+            };
         let scores = vec![
-            make("Classic", 6.0, 4.5, 50.0, 0.0),
-            make("Min-phase FIR", 2.0, 3.0, 35.0, 0.0),
-            make("Mixed-phase FIR", 2.0, 3.0, 18.0, 42.7),
+            make("Classic", true, 6.0, 4.5, 50.0, 0.0),
+            make("Min-phase FIR", true, 2.0, 3.0, 35.0, 0.0),
+            make("Mixed-phase FIR", true, 2.0, 3.0, 18.0, 42.7),
         ];
         assert_eq!(pick_winners(&scores), (Some(2), Some(1)));
+        // Before verification, recommendation prefers the best 0 ms method over 43 ms FIR.
+        let predicted = vec![
+            make("Classic", false, 6.0, 4.5, 0.0, 0.0),
+            make("Min-phase FIR", false, 2.0, 3.0, 0.0, 0.0),
+            make("Mixed-phase FIR", false, 1.8, 2.8, 0.0, 42.7),
+        ];
+        let (rec_idx, rec_text) = recommendation(&predicted).expect("recommendation");
+        assert_eq!(rec_idx, 1, "{rec_text}");
+        assert!(rec_text.contains("0 ms"), "{rec_text}");
     }
 
     #[test]
