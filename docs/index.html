@@ -242,9 +242,9 @@ footer { border-top: 1px solid var(--line); padding: 40px 0 60px; color: var(--m
     <div class="install"><span class="prompt">$</span><code class="cmd">curl -fsSL https://arturzielazny.github.io/correctsound/install.sh | sh</code><button class="copy" type="button" data-copy="curl -fsSL https://arturzielazny.github.io/correctsound/install.sh | sh">Copy</button></div>
     <p class="os-note">Then <code>correctsound --simulate</code> tours a simulated room. Ready-made for Linux and macOS (<a href="#install">Windows</a>), nothing to compile. Measuring real speakers works on Linux today; <a href="#where">what works where</a>.</p>
     <figure class="shot">
-      <img src="img/6-result.png" alt="The result screen: the measured response (orange), the target (dashed green) and the predicted result (blue), above the equalizer's curve and a list of filters" width="1800" height="1144">
+      <img src="img/6-result.png" alt="The compare screen: five correction methods ranked above the measured response (orange), the target (dashed green), the predicted result (blue), the equalizer's curve and target controls" width="1800" height="1144">
     </figure>
-    <figcaption>The result screen, running on the built-in simulator. Orange is what the mic heard, blue is what you will hear with the correction, and the lower chart is the equalizer itself.</figcaption>
+    <figcaption>The compare screen, running on the built-in simulator. Five correction methods are designed and compared side by side; orange is what the mic heard, blue is what you will hear with the correction, and the lower chart is the equalizer itself.</figcaption>
   </div>
 </header>
 
@@ -253,6 +253,14 @@ footer { border-top: 1px solid var(--line); padding: 40px 0 60px; color: var(--m
     <div class="eyebrow">What's new</div>
     <h2>Recent changes</h2>
     <dl class="changes">
+      <dt>29 Nov 2026</dt>
+      <dd><ul>
+        <li><b>Version 0.5.0.</b> One unified Compare screen replaces separate Result and Save steps: all five correction methods are designed side by side right after measuring, ranked by bass error, peaks, decay and mono L+R summation. Switch rows with <kbd>↑</kbd>/<kbd>↓</kbd>, audition loudness-matched presets live (<kbd>l</kbd>), verify one method (<kbd>v</kbd>) or all five (<kbd>b</kbd>) through EasyEffects, pick one or more with <kbd>Space</kbd>, install (<kbd>a</kbd>), export (<kbd>e</kbd>) or roll back (<kbd>u</kbd>).</li>
+        <li>Five correction methods: <b>Gentle PEQ</b>, <b>Tight PEQ</b> (deeper bass cuts, higher bass Q and paired cross-validation), <b>Two-Regime PEQ</b> (long-window bass plus frequency-dependent windowed direct sound, with shelves and mono-bass all-pass alignment), <b>Min-phase FIR</b> (16,384-tap zero-delay convolver kernel) and <b>Mixed-phase FIR</b> (16,384 taps with excess-phase and crossover linearisation).</li>
+        <li>Three target presets (<kbd>p</kbd>/<kbd>P</kbd>): <b>Studio</b> (neutral −0.5 dB/oct), <b>Natural</b> (+3 dB smooth bass shelf, default) and <b>Warm</b> (+5 dB bass shelf), sharing one smooth Butterworth speaker roll-off across all methods without false midbass cutoffs on SBIR dips.</li>
+        <li>Pre-sweep acoustic timing chirp and simultaneous L+R mono sweep: measures exact L/R acoustic alignment and how both speakers sum in the bass (shown in the Compare Mono L+R bar and chart), and improves room dimension guessing from the measurement.</li>
+        <li>Post-EQ decay waterfalls aligned to the raw level, descriptive EasyEffects preset names (including method and target), full benchmark reload in <code>correctsound review</code>, downstream EasyEffects output routing checks, and build timestamp in <code>--version</code>.</li>
+      </ul></dd>
       <dt>20 Nov 2026</dt>
       <dd><ul>
         <li><b>Version 0.4.3.</b> Under the hood: the calibration download, installing and rolling back the EQ, and each measurement sweep now keep track of where they are in one clear state each, so they cannot get mixed up. Changing the mic's serial number while its calibration file downloads can no longer load the wrong mic's file. Nothing else you see changes.</li>
@@ -453,7 +461,7 @@ footer { border-top: 1px solid var(--line); padding: 40px 0 60px; color: var(--m
 <section id="tour">
   <div class="wrap">
     <div class="eyebrow">Tour</div>
-    <h2>Five steps, one key each</h2>
+    <h2>Four steps, one key each</h2>
     <p class="lede">Every screen has one main action on <kbd>Enter</kbd>, <kbd>Esc</kbd> goes back, and <kbd>i</kbd> explains what is going on (<kbd>m</kbd> for the technical version). These screenshots are the real app, running against its built-in simulated room: <code>correctsound --simulate</code> works without any hardware.</p>
 
     <div class="steps">
@@ -484,18 +492,18 @@ footer { border-top: 1px solid var(--line); padding: 40px 0 60px; color: var(--m
       <div class="step">
         <div class="text">
           <div class="num">4</div>
-          <h3>Result</h3>
-          <p>The measurement, the target and the predicted result, with the equalizer drawn below: every filter on its own (cuts in red, boosts in green) and the whole thing. How many filters and how high to correct are chosen automatically; <kbd>t</kbd>, <kbd>h</kbd> and <kbd>f</kbd> override them and the design updates instantly.</p>
+          <h3>Compare and tune</h3>
+          <p>All five correction methods (Gentle PEQ, Tight PEQ, Two-Regime PEQ, Min-phase FIR and Mixed-phase FIR) are designed side by side right away, with the measurement, shared target, predicted result and equalizer curves below. Move between rows with <kbd>↑</kbd>/<kbd>↓</kbd>, switch target presets with <kbd>p</kbd> (Studio, Natural, Warm), adjust tilt, high limit or filter count (<kbd>t</kbd>, <kbd>h</kbd>, <kbd>f</kbd>), or audition any method live at matched loudness (<kbd>l</kbd>).</p>
         </div>
-        <figure class="shot zoom"><img loading="lazy" src="img/6-result.png" alt="Result screen with response and equalizer charts"></figure>
+        <figure class="shot zoom"><img loading="lazy" src="img/6-result.png" alt="Compare screen with five correction methods, response charts, equalizer curves and target controls"></figure>
       </div>
       <div class="step">
         <div class="text">
-          <div class="num">5</div>
-          <h3>Install, verify, keep or roll back</h3>
-          <p>Three steps, each with its key on the screen. <kbd>a</kbd> backs up your EasyEffects settings, installs the preset as <code>CoSo-001-DDMMYYYY</code>, loads it and makes it load automatically for that output. <kbd>v</kbd> plays the sweeps again, this time through EasyEffects, and compares the result with the prediction: the purple line should sit on the blue one. If you measured several mic positions, put the mic back at the first one: the comparison is made for that spot. Then keep it (<kbd>Enter</kbd>), or <kbd>u</kbd> rolls EasyEffects back to how it was: the preset it had loaded and what it loaded automatically. The new preset stays in its list, to try again later.</p>
+          <div class="num">✓</div>
+          <h3>Verify, install, keep or roll back</h3>
+          <p>Right on the Compare screen: <kbd>v</kbd> verifies the highlighted method (or <kbd>b</kbd> all five) by playing the sweeps again through EasyEffects — the purple line should sit on the blue prediction, with live bass decay and Mono L+R summation scores. Check one or more methods with <kbd>Space</kbd> and press <kbd>a</kbd> to back up EasyEffects, install descriptive presets (such as <code>CoSo-001-…-TightPEQ-Natural</code>), load the primary and set autoload. Then keep it (<kbd>Enter</kbd>), or <kbd>u</kbd> rolls EasyEffects back to how it was.</p>
         </div>
-        <figure class="shot zoom"><img loading="lazy" src="img/7-saved-verified.png" alt="Save screen showing the preset loaded and the verification matching the prediction within 0.2 dB"></figure>
+        <figure class="shot zoom"><img loading="lazy" src="img/7-saved-verified.png" alt="Compare screen showing the preset installed and the verification matching the prediction within 0.3 dB"></figure>
       </div>
     </div>
   </div>
@@ -947,12 +955,13 @@ correctsound --window        # in a window of its own, drawn on the GPU</pre>
     <table style="margin-top:26px">
       <tr><th>Key</th><th>Where</th><th>Does</th></tr>
       <tr><td><kbd>Enter</kbd></td><td>everywhere</td><td>the screen's main action</td></tr>
-      <tr><td><kbd>a</kbd></td><td>measure / save</td><td>add a mic position / install in EasyEffects</td></tr>
-      <tr><td><kbd>p</kbd></td><td>measure</td><td>live placement and room treatment</td></tr>
+      <tr><td><kbd>a</kbd></td><td>measure / compare</td><td>add a mic position / install checked or highlighted method(s) in EasyEffects</td></tr>
+      <tr><td><kbd>p</kbd></td><td>measure / compare</td><td>live placement and room treatment / target preset (Studio, Natural, Warm)</td></tr>
       <tr><td><kbd>m</kbd></td><td>placement</td><td>mode: sweeps or fast sweeps</td></tr>
-      <tr><td><kbd>Tab</kbd></td><td>measure / result / save</td><td>the charts: both channels, the left only, the right only (in placement, the decay and the room screen: the other speaker)</td></tr>
-      <tr><td><kbd>t</kbd> <kbd>h</kbd> <kbd>f</kbd> <kbd>d</kbd></td><td>result</td><td>tilt, high limit, filter count, back to automatic</td></tr>
-      <tr><td><kbd>v</kbd> <kbd>u</kbd></td><td>save</td><td>verify through EasyEffects / roll EasyEffects back to how it was</td></tr>
+      <tr><td><kbd>Tab</kbd></td><td>measure / compare</td><td>the charts: both channels, left, right or Mono L+R (in placement, decay and room: the other speaker)</td></tr>
+      <tr><td><kbd>↑</kbd><kbd>↓</kbd> <kbd>Space</kbd> <kbd>l</kbd></td><td>compare</td><td>highlight a method, check methods to install together, listen live at matched loudness</td></tr>
+      <tr><td><kbd>t</kbd> <kbd>h</kbd> <kbd>f</kbd> <kbd>x</kbd> <kbd>d</kbd></td><td>compare</td><td>tilt, high limit, filter count, reset defaults, cycle chart view</td></tr>
+      <tr><td><kbd>v</kbd> <kbd>b</kbd> <kbd>e</kbd> <kbd>u</kbd></td><td>compare</td><td>verify highlighted method / verify all five / export all five / stop audition or roll back EasyEffects</td></tr>
       <tr><td><kbd>c</kbd> <kbd>w</kbd> <kbd>r</kbd> <kbd>i</kbd></td><td>after measuring</td><td>curiosities, decay waterfall, the room from above, how it works</td></tr>
       <tr><td><kbd>↑</kbd><kbd>↓</kbd> <kbd>←</kbd><kbd>→</kbd> <kbd>[</kbd><kbd>]</kbd> <kbd>v</kbd> <kbd>g</kbd></td><td>room screen</td><td>choose a number, change it by 5 cm (or type metres and Enter), the standing wave shown, where to sit (the bass at every spot), next room on the list (<kbd>G</kbd> previous; <kbd>m</kbd> mirrors the setup to the other side wall; <kbd>x</kbd> twice deletes one of yours)</td></tr>
     </table>
@@ -969,8 +978,8 @@ correctsound --window        # in a window of its own, drawn on the GPU</pre>
     <p>While running: it pauses EasyEffects, sets the mic's input volume to unity and may change the output volume if you ask. All of that is restored on exit, including on errors, signals and a closed terminal. When you apply, it backs up EasyEffects' settings into the session folder before installing the preset.</p>
     <h3>Left and right separately?</h3>
     <p>Yes. Each speaker gets its own measurement, target level and filters, in one split-channel equalizer. A loudness difference between them is fixed with balance, not with filters.</p>
-    <h3>Why not FIR, phase correction, time alignment?</h3>
-    <p>For a seated listener in a normal room, most audible, correctable problems are in the magnitude response, and parametric EQ fixes them with no latency and in a form you can read and edit. FIR is on the list of ideas; the prompts above show how to add it.</p>
+    <h3>PEQ or FIR? What about phase and time alignment?</h3>
+    <p>CorrectSound designs both side by side on the Compare screen: three zero-latency parametric EQ methods (Gentle PEQ, Tight PEQ, and Two-Regime PEQ with mono-bass all-pass alignment) plus 16,384-tap Min-phase FIR (0 ms delay) and Mixed-phase FIR (43 ms delay, with excess-phase and crossover linearisation) for EasyEffects' Convolver plugin. A pre-sweep acoustic timing chirp measures exact L/R alignment, and you can verify and listen to all five at matched loudness before deciding.</p>
     <h3>Mac? Windows? Another Linux?</h3>
     <p>It runs on any Linux distribution with PipeWire, not just Arch; EasyEffects is optional. On macOS and Windows it builds and the simulator works today, but measuring real speakers needs a platform module, one folder under <code>src/platform/</code>. <a href="#platforms">Here is how</a>, with a prompt for your AI agent.</p>
     <h3>Can I use another mic?</h3>

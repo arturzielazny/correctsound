@@ -35,13 +35,15 @@ On Linux it needs PipeWire (`pw-cat`, `pw-dump`), WirePlumber (`wpctl`) and `als
 (`amixer`). EasyEffects is optional: without it you still get the EQ files. On macOS and Windows
 only the simulator and saved sessions work so far.
 
-Five steps, one key each: setup, level, measure, result, save. Setup is one screen for the mic,
+Four steps, one key each: setup, level, measure, compare. Setup is one screen for the mic,
 its calibration file (type the serial number once; the file is downloaded and saved), its gain
 and the output, and on later runs it is one Enter. On the
 way, `p` opens live placement for room treatment, `r` your room seen from above, `w` the bass
 decay, `c` curiosities about your room, `i` how it works. `Esc` goes back, `q` quits, and
-everything the app changes is put back when it exits. On the save step you install the EQ
-(`a`), verify it with the sweeps played through EasyEffects (`v`), then keep it or roll
+everything the app changes is put back when it exits. On the compare step you compare five
+correction methods (Gentle PEQ, Tight PEQ, Two-Regime PEQ, Min-phase FIR and Mixed-phase FIR),
+switch target presets (`p`), listen live (`l`), verify with the sweeps played through
+EasyEffects (`v` or `b` for all five), install one or more presets (`a`), and keep them or roll
 EasyEffects back to how it was (`u`).
 
 Other commands: `correctsound sessions` lists saved measurements, `correctsound review [N]`
