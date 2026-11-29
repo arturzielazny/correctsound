@@ -449,25 +449,26 @@ fn interpolate(points: &[(f64, f64)], freq: f64) -> f64 {
 const ROLLOFF_SEARCH_FROM_HZ: f64 = 200.0;
 const ROLLOFF_DB: f64 = 6.0;
 
-/// The speaker's bass limit: below it the asymmetric 1-octave 75th-percentile envelope stays
+/// The speaker's bass limit: below it the asymmetric half-octave 75th-percentile envelope stays
 /// more than [`ROLLOFF_DB`] below [`Target::reference_db`] all the way down to [`GRID_LOW_HZ`]
-/// (a genuine enclosure roll-off, unlike a 70–100 Hz room/SBIR cancellation dip that recovers
+/// (a genuine enclosure roll-off, unlike a 60–150 Hz room/SBIR cancellation dip that recovers
 /// below it).
 ///
-/// Over the asymmetric 1-octave window `[f·2^(-0.75) .. f·2^(+0.25)]`, 75% of the window lies
+/// Over the asymmetric 0.5-octave window `[f·2^(-0.375) .. f·2^(+0.125)]`, 75% of the window lies
 /// below `f` and 25% above `f`, so on any monotonic roll-off slope (12–24 dB/oct) the 75th
-/// percentile equals the curve value at `f` with zero slope bias. At the same time, narrow room
-/// cancellation notches below 25% of an octave cannot fake an early roll-off, and a single
-/// narrow room-mode spike below the roll-off cannot fake bass extension. Comparing against flat
-/// `reference_db` keeps the detected physical bass limit invariant to user tilt and preset.
+/// percentile equals the curve value at `f` with zero slope bias. At the same time, room notches
+/// and broad SBIR dips above a real bass passband cannot fake an early roll-off, while a single
+/// narrow room-mode spike (< 0.125 oct wide) below the roll-off cannot fake bass extension.
+/// Comparing against flat `reference_db` keeps the detected physical bass limit invariant to user
+/// tilt and preset.
 fn rolloff(response: &Response, target: &Target) -> Option<f64> {
     let dev: Vec<f64> = response
         .db
         .iter()
         .map(|&d| d - target.reference_db)
         .collect();
-    let lo_span = (POINTS_PER_OCTAVE * 0.75).round() as usize;
-    let hi_span = (POINTS_PER_OCTAVE * 0.25).round() as usize;
+    let lo_span = (POINTS_PER_OCTAVE * 0.375).round() as usize;
+    let hi_span = (POINTS_PER_OCTAVE * 0.125).round() as usize;
     let start = response
         .freqs
         .iter()
@@ -683,6 +684,28 @@ mod tests {
             "target flattened out between 22.7 Hz ({:.2}) and 20 Hz ({:.2})",
             t.db_at(22.7),
             t.db_at(20.0)
+        );
+    }
+
+    #[test]
+    fn broad_sbir_dip_plus_low_notch_does_not_fake_midbass_rolloff() {
+        // A 32 Hz speaker whose bass passband has both a sharp room notch near 40 Hz and a
+        // broad -8 dB SBIR dip across 55-150 Hz, with healthy bass output at 32-36 Hz and 45 Hz.
+        let r = response(|f| {
+            let base = if f >= 32.0 {
+                80.0
+            } else {
+                80.0 - 24.0 * (32.0 / f).log2()
+            };
+            let notch = -20.0 * (-((f / 40.0).log2() / 0.06).powi(2)).exp();
+            let sbir = -8.0 * (-((f / 90.0).log2() / 0.65).powi(2)).exp();
+            base + notch + sbir
+        });
+        let t = Target::for_response(&r, &DesignOptions::default());
+        assert!(
+            t.low_hz < 50.0,
+            "broad SBIR dip + 40 Hz notch must not push low_hz into midbass; got {:.1} Hz",
+            t.low_hz
         );
     }
 }

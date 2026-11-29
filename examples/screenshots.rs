@@ -160,9 +160,14 @@ fn main() {
 
     press(&mut app, KeyCode::Char('a'));
     press(&mut app, KeyCode::Char('v'));
-    tick_until(&mut app, |a| {
-        a.compare.any_verified(a.design_options.tuning_key()) && !a.compare.verifying()
-    });
+    tick_until(&mut app, |a| !a.compare.verifying());
+    assert!(
+        app.compare.any_verified(app.design_options.tuning_key()),
+        "verification failed: msg={:?} issue={:?} err={:?}",
+        app.message,
+        app.measure.issue,
+        app.compare.error
+    );
     shots.take(&app, "7-saved-verified");
     let _ = std::fs::remove_dir_all(root);
 }
@@ -176,8 +181,10 @@ fn tick_until(app: &mut App, done: impl Fn(&App) -> bool) {
     while !done(app) {
         assert!(
             start.elapsed() < Duration::from_secs(60),
-            "timed out: {app:?} {:?}",
-            app.message
+            "timed out: {app:?} msg={:?} issue={:?} err={:?}",
+            app.message,
+            app.measure.issue,
+            app.compare.error
         );
         app.tick();
         std::thread::sleep(Duration::from_millis(10));
