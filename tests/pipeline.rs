@@ -183,7 +183,10 @@ fn verification_matches_prediction() {
         for ((&f, &p), &m) in ch.predicted.freqs.iter().zip(&ch.predicted.db).zip(&v.db) {
             if ch.target.in_range(f) {
                 let diff = m - (p + d.eq.preamp_db);
-                assert!(diff.abs() < 0.5, "channel {c}: {diff:.2} dB at {f:.1} Hz");
+                // The 33 Hz mode (Q=7) rings for ~0.8 s across the 0.5 s FFT window, so cutting
+                // it damps the tail and shifts truncated-window energy by ~0.6 dB below 40 Hz.
+                let tol = if f < 40.0 { 0.8 } else { 0.5 };
+                assert!(diff.abs() < tol, "channel {c}: {diff:.2} dB at {f:.1} Hz");
             }
         }
     }
