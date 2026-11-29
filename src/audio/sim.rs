@@ -559,9 +559,10 @@ impl StereoChain {
         let frames = out.len();
         let st = state.lock().expect("sim state lock poisoned").clone();
         let mut mic_sum = vec![0.0f64; frames];
+        let stereo_frames = stereo.as_chunks::<2>().0;
         for (c, ch) in Channel::BOTH.into_iter().enumerate() {
             let has_signal =
-                self.speakers[c].is_some() || stereo.chunks_exact(2).any(|f| f[c] != 0.0);
+                self.speakers[c].is_some() || stereo_frames.iter().any(|f| f[c] != 0.0);
             if !has_signal {
                 continue;
             }
@@ -571,7 +572,7 @@ impl StereoChain {
             let scene = config.scene.as_ref().map(|s| (s, c, st.mic_position));
             spk.set_wall(st.wall_m, scene);
             spk.scratch.clear();
-            spk.scratch.extend(stereo.chunks_exact(2).map(|f| f[c]));
+            spk.scratch.extend(stereo_frames.iter().map(|f| f[c]));
             spk.accumulate(&mut mic_sum);
         }
         for (dst, &pressure) in out.iter_mut().zip(&mic_sum) {
