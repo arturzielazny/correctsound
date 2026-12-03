@@ -157,7 +157,7 @@ The app must answer at once. `tests/performance.rs` reviews a simulated measurem
 5K-monitor-sized terminal and fails when a key waits for heavy work, a frame sends
 uncompressed images, a run of keys is worked out once per key, or drawing slows down (its
 drawing budgets are measured against a yardstick on the machine running it). Heavy work
-(designing the EQ, guessing the room) runs in the background or once per frame, never on
+(designing the EQ) runs in the background or once per frame, never on
 the key; work that repeats per pixel or per cell stays out of loops. Run it with
 `-- --nocapture` to see the times. The window has its own, `tests/window.rs`
 (`cargo test --test window`); charts draw through `Canvas`, so they work

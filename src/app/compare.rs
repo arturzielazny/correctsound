@@ -20,7 +20,7 @@ use crate::eq::fit::Design;
 use crate::eq::method::DesignContext;
 use crate::eq::target::{DesignOptions, HIGH_LIMIT_PRESETS, TuningKey};
 use crate::eq::{CorrectionMethod, export};
-use crate::platform::Applied;
+use crate::platform::{Applied, PresetCleanup, preset_name};
 
 /// Owned measurements shared with background design jobs without copying per key press.
 pub(super) struct DesignSnapshot {
@@ -140,18 +140,23 @@ pub struct CompareState {
     compact_layout: Cell<bool>,
     /// One-time Enter guard when an EQ host is running and nothing is installed yet.
     pub quit_guard: bool,
+    /// Set by `D`: CorrectSound's presets in the EQ host that nothing uses, shown to the user
+    /// until the next key (`y` deletes them, any other keeps them).
+    pub delete_confirm: Option<PresetCleanup>,
     /// EQ host install / rollback state.
     pub install: InstallState,
-    /// Additional named presets saved alongside the primary autoload preset.
-    pub extra_installed: Vec<String>,
     /// Temporary EQ host handle opened by live auditioning (`l`).
     pub audition_applied: Option<Applied>,
     /// Canonical session files written for the primary method.
     pub written: Vec<PathBuf>,
     /// Directory containing exported multi-method files from `e`, if exported.
     pub exported_dir: Option<PathBuf>,
-    /// Comparison presets exported into the EQ host (`CoSo-Compare-*`) via `e`.
+    /// Comparison presets exported into the EQ host (`CS-Compare-*`) via `e`.
     pub exported_presets: Vec<String>,
+    /// The number and date the next install's presets are named with
+    /// ([`preset_name::installed`]), from the EQ host's presets when Compare opens and after
+    /// each change to them.
+    pub next_preset: Option<(u32, chrono::NaiveDate)>,
     /// Path to `benchmark-summary.txt`, once written.
     pub summary_path: Option<PathBuf>,
     /// True when tuning or selection changed since root session files were last written.
@@ -188,6 +193,48 @@ impl CompareState {
             InstallState::Installed { method, .. } => *method,
             _ => None,
         }
+    }
+
+    /// The methods saved beside the installed one, with their presets' names.
+    #[must_use]
+    pub fn extra_installed(&self) -> &[(CorrectionMethod, String)] {
+        match &self.install {
+            InstallState::Installed { extras, .. } => extras,
+            _ => &[],
+        }
+    }
+
+    /// The row of `method` in the leaderboard: 1 for the first method (0 is Raw).
+    #[must_use]
+    pub fn row_of(&self, method: CorrectionMethod) -> usize {
+        self.designs
+            .iter()
+            .position(|(m, _, _)| *m == method)
+            .map_or(0, |i| i + 1)
+    }
+
+    /// What `a` installs, as indices into [`Self::designs`], the one it loads first: the
+    /// checked methods (the highlighted one first when it is checked), or else the highlighted
+    /// one. Empty on Raw with nothing checked.
+    #[must_use]
+    pub fn install_picks(&self) -> Vec<usize> {
+        let mut picks: Vec<usize> = self
+            .selected
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &on)| (on && i < self.designs.len()).then_some(i))
+            .collect();
+        if picks.is_empty() {
+            if self.cursor >= 1 && self.cursor <= self.designs.len() {
+                picks.push(self.cursor - 1);
+            }
+        } else if self.cursor >= 1
+            && let Some(pos) = picks.iter().position(|&i| i == self.cursor - 1)
+        {
+            let primary = picks.remove(pos);
+            picks.insert(0, primary);
+        }
+        picks
     }
 
     /// What rolling the EQ host back did, if rolled back.
@@ -466,6 +513,7 @@ impl App {
                 ..CompareState::default()
             };
         }
+        self.refresh_next_preset();
         if fresh_gen || stale_opts {
             let Some(inputs) = self.design_inputs() else {
                 return;
@@ -790,6 +838,8 @@ impl App {
             }
             // Export all 5 loudness-matched methods to disk (+ EQ host presets if running).
             KeyCode::Char('e') => self.export_all_methods(),
+            // Delete the presets earlier sessions left in the EQ host (pressed twice).
+            KeyCode::Char('D') => self.ask_delete_presets(),
             // Stop live audition, or roll back installed EQ.
             KeyCode::Char('u') => {
                 if self.compare.audition_applied.is_some() {
@@ -915,12 +965,12 @@ impl App {
                     channels: [Vec::new(), Vec::new()],
                     fir: None,
                 },
-                "CoSo-Listen-Raw".to_owned(),
+                preset_name::listen(0, "Raw"),
             )
         } else if let Some((method, design, _)) = self.compare.designs.get(cursor - 1) {
             (
                 design.eq.clone(),
-                format!("CoSo-Listen-{}", method.preset_tag()),
+                preset_name::listen(cursor, method.preset_tag()),
             )
         } else {
             return;
@@ -959,12 +1009,12 @@ impl App {
                     channels: [Vec::new(), Vec::new()],
                     fir: None,
                 },
-                "CoSo-Listen-Raw".to_owned(),
+                preset_name::listen(0, "Raw"),
             )
         } else if let Some((method, design, _)) = self.compare.designs.get(row - 1) {
             (
                 design.eq.clone(),
-                format!("CoSo-Listen-{}", method.preset_tag()),
+                preset_name::listen(row, method.preset_tag()),
             )
         } else {
             return;
@@ -1042,7 +1092,7 @@ impl App {
                 return;
             }
         };
-        let name = format!("CoSo-Verify-{}", method.preset_tag());
+        let name = preset_name::verify(self.compare.row_of(method), method.preset_tag());
         match self.system.load_temporary_eq(&eq, &name, &parent) {
             Ok(applied) => {
                 if let Some(q) = &mut self.compare.verify_queue {
@@ -1170,28 +1220,26 @@ impl App {
     /// alongside it cleanly.
     fn install_selection(&mut self) {
         self.settle_compare_designs();
-        let mut indices: Vec<usize> = self
-            .compare
-            .selected
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &on)| on.then_some(i))
-            .collect();
+        let indices = self.compare.install_picks();
         if indices.is_empty() {
-            if self.compare.cursor >= 1 && self.compare.cursor <= self.compare.designs.len() {
-                indices.push(self.compare.cursor - 1);
-            } else {
-                self.message = Some(
-                    "Move to a correction method (↓) or check one with Space before pressing a to install."
-                        .into(),
-                );
-                return;
-            }
-        } else if self.compare.cursor >= 1
-            && let Some(pos) = indices.iter().position(|&i| i == self.compare.cursor - 1)
-        {
-            let primary = indices.remove(pos);
-            indices.insert(0, primary);
+            self.message = Some(
+                "Move to a correction method (↓) or check one with Space before pressing a to install."
+                    .into(),
+            );
+            return;
+        }
+        if self.installed_as_picked() {
+            // Listening to it stops: what plays is the installed preset.
+            self.restore_audition_if_active();
+            let name = self
+                .compare
+                .applied()
+                .map_or_else(String::new, |a| a.preset_name.clone());
+            self.message = Some(format!(
+                "{name} is already installed in {}. Nothing changed.",
+                self.eq_host_name()
+            ));
+            return;
         }
 
         let picks: Vec<(CorrectionMethod, Design)> = indices
@@ -1219,42 +1267,144 @@ impl App {
         self.write_summary_file();
         self.save_session_info();
 
-        let primary_tag = self.method_preset_tag(primary_method);
+        // The number again, in case another install happened since Compare opened.
+        self.refresh_next_preset();
+        let names = self.install_names();
+        let Some((_, primary_name)) = names.first() else {
+            return;
+        };
         match self
             .system
-            .apply_eq(&primary_design.eq, &primary_tag, &parent, &sink)
+            .apply_eq(&primary_design.eq, primary_name, &parent, &sink)
         {
             Ok(applied) => {
-                // Keep secondary presets on the same sequence+date prefix as the primary.
-                let prefix = applied
-                    .preset_name
-                    .strip_suffix(&format!("-{primary_tag}"))
-                    .unwrap_or(&applied.preset_name);
+                self.compare.error = None;
                 let mut extras = Vec::new();
-                for (method, design) in picks.iter().skip(1) {
-                    let extra_name = format!("{prefix}-{}", self.method_preset_tag(*method));
-                    match self.system.save_named_preset(&design.eq, &extra_name) {
-                        Ok(_) => extras.push(extra_name),
+                for ((method, design), (_, name)) in picks.iter().zip(&names).skip(1) {
+                    match self.system.save_named_preset(&design.eq, name) {
+                        Ok(_) => extras.push((*method, name.clone())),
                         Err(e) => {
-                            self.compare.error = Some(format!("Saving {extra_name}: {e:#}"));
+                            self.compare.error = Some(format!("Saving {name}: {e:#}"));
                             break;
                         }
                     }
                 }
                 self.compare.audition_applied = None;
                 self.compare.auditioning = None;
-                self.compare.extra_installed = extras;
                 self.compare.install = InstallState::Installed {
                     applied,
                     method: Some(primary_method),
+                    extras,
                     options_key: Some(self.design_options.tuning_key()),
                 };
+                self.refresh_next_preset();
                 self.compare.files_dirty = false;
                 self.compare.quit_guard = false;
-                self.compare.error = None;
                 self.message = None;
             }
             Err(e) => self.compare.error = Some(format!("{e:#}")),
+        }
+    }
+
+    /// Reads the number the next install's presets take from the EQ host's presets, with
+    /// today's date ([`CompareState::next_preset`]).
+    fn refresh_next_preset(&mut self) {
+        let names = self.system.preset_names();
+        let number = preset_name::next_number(names.iter().map(String::as_str));
+        self.compare.next_preset = Some((number, chrono::Local::now().date_naive()));
+    }
+
+    /// The presets `a` would install now, the one it loads first: each method with its
+    /// preset's name, `CS-07-261202-04-MinPhaseFIR-Natural`. Empty on Raw with nothing checked.
+    #[must_use]
+    pub fn install_names(&self) -> Vec<(CorrectionMethod, String)> {
+        let Some((number, date)) = self.compare.next_preset else {
+            return Vec::new();
+        };
+        self.compare
+            .install_picks()
+            .into_iter()
+            .filter_map(|i| {
+                let (method, _, _) = self.compare.designs.get(i)?;
+                let tag = self.method_preset_tag(*method);
+                Some((*method, preset_name::installed(number, date, i + 1, &tag)))
+            })
+            .collect()
+    }
+
+    /// Whether `a` would install what is installed now: the same methods with the same tuning.
+    #[must_use]
+    pub fn installed_as_picked(&self) -> bool {
+        let InstallState::Installed {
+            method: Some(method),
+            extras,
+            options_key,
+            ..
+        } = &self.compare.install
+        else {
+            return false;
+        };
+        let picks: Vec<CorrectionMethod> = self
+            .compare
+            .install_picks()
+            .into_iter()
+            .filter_map(|i| self.compare.designs.get(i).map(|(m, _, _)| *m))
+            .collect();
+        let Some((first, rest)) = picks.split_first() else {
+            return false;
+        };
+        first == method
+            && *options_key == Some(self.design_options.tuning_key())
+            && rest.len() == extras.len()
+            && rest.iter().all(|m| extras.iter().any(|(e, _)| e == m))
+    }
+
+    /// `D`: lists CorrectSound's presets in the EQ host that nothing uses now, this session's
+    /// included, and asks whether to delete them ([`Self::answer_delete_presets`]).
+    fn ask_delete_presets(&mut self) {
+        if self.devices.as_ref().is_none_or(|d| d.eq_host.is_none()) {
+            self.message = Some("No EQ program was found to delete presets from.".into());
+            return;
+        }
+        // Listening stops first: the preset loaded for it is one to delete, not one in use.
+        self.restore_audition_if_active();
+        match self.system.unused_presets() {
+            Ok(found) if found.is_empty() => {
+                self.compare.error = None;
+                self.message = Some(deleted_presets_message(&found, self.eq_host_name()));
+            }
+            Ok(found) => {
+                self.compare.error = None;
+                self.message = None;
+                self.compare.delete_confirm = Some(found);
+            }
+            Err(e) => self.compare.error = Some(format!("Could not list the presets: {e:#}")),
+        }
+    }
+
+    /// The key after `D`: `y` deletes the presets it listed, any other key keeps them.
+    pub(super) fn answer_delete_presets(&mut self, code: KeyCode) {
+        let Some(agreed) = self.compare.delete_confirm.take() else {
+            return;
+        };
+        if code != KeyCode::Char('y') {
+            self.message = Some("Nothing was deleted.".into());
+            return;
+        }
+        match self.system.delete_unused_presets(&agreed) {
+            Ok(done) => {
+                // What the screen says is saved in the EQ host must still be there.
+                if let InstallState::Installed { extras, .. } = &mut self.compare.install {
+                    extras.retain(|(_, name)| !done.deleted.contains(name));
+                }
+                self.compare
+                    .exported_presets
+                    .retain(|name| !done.deleted.contains(name));
+                self.refresh_next_preset();
+                self.compare.error = None;
+                self.message = Some(deleted_presets_message(&done, self.eq_host_name()));
+            }
+            Err(e) => self.compare.error = Some(format!("Could not delete the presets: {e:#}")),
         }
     }
 
@@ -1266,7 +1416,6 @@ impl App {
         match self.system.undo_eq(applied) {
             Ok(done) => {
                 self.compare.install = InstallState::RolledBack(done);
-                self.compare.extra_installed.clear();
                 self.compare.audition_applied = None;
                 self.compare.auditioning = None;
                 self.compare.error = None;
@@ -1277,7 +1426,7 @@ impl App {
     }
 
     /// Exports all 5 loudness-matched methods into `<session>/methods/<slug>/`, updates root
-    /// canonical files for the primary pick, and saves `CoSo-Compare-<Method>-<Target>` presets
+    /// canonical files for the primary pick, and saves `CS-Compare-<row>-<Method>-<Target>` presets
     /// in the EQ host if one is running (without changing autoload or active preset).
     fn export_all_methods(&mut self) {
         self.settle_compare_designs();
@@ -1336,7 +1485,8 @@ impl App {
         if self.can_apply() {
             let mut names = Vec::with_capacity(all.len());
             for (method, design) in &all {
-                let name = format!("CoSo-Compare-{}", self.method_preset_tag(*method));
+                let row = self.compare.row_of(*method);
+                let name = preset_name::compare(row, &self.method_preset_tag(*method));
                 match self.system.save_named_preset(&design.eq, &name) {
                     Ok(_) => names.push(name),
                     Err(e) => {
@@ -1612,10 +1762,16 @@ impl App {
                     Some(output) => format!(", and loads it by itself for {output}"),
                     None => String::new(),
                 };
-                let extras = if self.compare.extra_installed.is_empty() {
-                    String::new()
-                } else {
-                    format!(" Also saved: {}.", self.compare.extra_installed.join(", "))
+                let extras = match self.compare.extra_installed() {
+                    [] => String::new(),
+                    saved => format!(
+                        " Also saved: {}.",
+                        saved
+                            .iter()
+                            .map(|(_, name)| name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
                 };
                 lines.push(format!(
                     "The EQ stays installed: {host} has the preset {} loaded{auto}.{extras} Your \
@@ -1647,4 +1803,32 @@ impl App {
         }
         lines
     }
+}
+
+/// What deleting the unused presets did (or, with nothing to delete, found), for the user:
+/// "Deleted 28 presets and 12 FIR filter files from EasyEffects. CS-07-261202-04-MinPhaseFIR-Natural
+/// stays: it is still in use."
+fn deleted_presets_message(done: &PresetCleanup, host: &str) -> String {
+    let presets = count(done.deleted.len(), "preset", "presets");
+    let files = count(
+        done.filter_files.len(),
+        "FIR filter file",
+        "FIR filter files",
+    );
+    let what = match (done.deleted.is_empty(), done.filter_files.is_empty()) {
+        (true, true) => format!("CorrectSound has nothing in {host} that could be deleted"),
+        (false, true) => format!("Deleted {presets} from {host}"),
+        (true, false) => format!("Deleted {files} from {host}"),
+        (false, false) => format!("Deleted {presets} and {files} from {host}"),
+    };
+    match done.kept.as_slice() {
+        [] => format!("{what}."),
+        [one] => format!("{what}. {one} stays: it is still in use."),
+        more => format!("{what}. {} stay: they are still in use.", more.join(", ")),
+    }
+}
+
+/// "1 preset", "3 presets".
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
 }

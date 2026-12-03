@@ -189,7 +189,7 @@ fn measuring_the_wrong_output_is_caught() {
 }
 
 #[test]
-fn the_room_screen_finds_the_simulated_room() {
+fn the_true_room_explains_the_simulated_measurement() {
     // A room of known size and layout: 5.64 × 5.24 m, the speakers in its right-hand corner.
     let config = SimConfig::living_room();
     let truth = config.scene.clone().expect("a room").setup;
@@ -213,27 +213,38 @@ fn the_room_screen_finds_the_simulated_room() {
     eprintln!("33 Hz rings {:.2} s (simulated 1.6 s)", side.t60_s);
     assert!((1.1..=2.2).contains(&side.t60_s), "{side:?}");
 
-    // The room screen guesses the room from the measurement alone.
+    // The room screen opens on an unsaved starter room; entering the living room's real
+    // dimensions reproduces the measured bass and identifies the 32.7 Hz side-to-side mode.
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.step, Step::Compare);
     press(&mut app, KeyCode::Char('r'));
     assert_eq!(app.overlay, Some(Overlay::Room));
-    let best = app.room.guesses.first().expect("a guess").setup;
-    eprintln!(
-        "guessed {:.2} × {:.2} × {:.2} m, speakers {:.2} and {:.2} m from the left wall",
-        best.room.length, best.room.width, best.room.height, best.speakers[0].y, best.speakers[1].y
-    );
-    let near = |got: f64, want: f64| (got / want - 1.0).abs() < 0.04;
+    assert!(app.room.showing_draft());
     assert!(
-        near(best.room.length, truth.room.length) && near(best.room.width, truth.room.width),
-        "guessed {:?}",
-        best.room
+        app.room.current().is_none(),
+        "draft starter room must not run the modal model"
     );
-    let middle =
-        |s: &correctsound::dsp::roommodel::Setup| (s.speakers[0].y + s.speakers[1].y) / 2.0;
+    app.room.load(vec![truth], None);
+    app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert_eq!(app.overlay, Some(Overlay::Room));
+    let derived = app.room.current().expect("derived model for entered room");
+    let worst = derived
+        .agreement_db
+        .iter()
+        .flatten()
+        .copied()
+        .fold(0.0, f64::max);
     assert!(
-        middle(&best) > best.room.width / 2.0,
-        "the speakers are in the right-hand corner, not the left: {best:?}"
+        worst <= correctsound::app::room::GOOD_AGREEMENT_DB,
+        "true room should match the measurement well; got worst ±{worst:.2} dB"
+    );
+    assert!(
+        derived.named.iter().any(|n| n
+            .mode
+            .is_some_and(|m| m.order == [0, 1, 0] && (n.measured.hz - 32.7).abs() < 1.5)),
+        "expected 32.7 Hz side-to-side mode named: {:?}",
+        derived.named
     );
 
     // Every screen draws at a small, a usual and an ultrawide terminal size.

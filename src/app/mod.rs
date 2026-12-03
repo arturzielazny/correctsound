@@ -142,6 +142,8 @@ pub enum InstallState {
         applied: Applied,
         /// Primary method installed (if known).
         method: Option<crate::eq::CorrectionMethod>,
+        /// The methods saved beside it (picked with it, not loaded), with their presets' names.
+        extras: Vec<(crate::eq::CorrectionMethod, String)>,
         /// Tuning configuration that was installed (to flag if options changed afterward).
         options_key: Option<crate::eq::target::TuningKey>,
     },
@@ -213,8 +215,6 @@ pub struct App {
     saved_verify_job: Option<Receiver<compare::LoadedVerifications>>,
     /// Design batches worked out so far (in the background or synchronously).
     pub designs_run: usize,
-    /// The room guessed in the background: the measurement generation and the guesses.
-    room_job: Option<Receiver<(u64, Vec<crate::dsp::roommodel::Guess>)>>,
     /// True when keys changed the room screen since it was last worked out.
     room_stale: bool,
     /// The speaker the room screen and the decay view show (0 left, 1 right).
@@ -359,7 +359,6 @@ impl App {
             design_job: None,
             saved_verify_job: None,
             designs_run: 0,
-            room_job: None,
             room_stale: false,
             view_channel: 0,
             shown: Shown::Both,
@@ -486,7 +485,6 @@ impl App {
         self.session = Some(session);
         self.step = Step::Compare;
         self.enter_compare();
-        self.start_room_guess();
         self.start_saved_verify_load(dir, has_saved_options);
         Ok(())
     }
@@ -582,7 +580,6 @@ impl App {
             }
             Step::Compare => {
                 self.enter_compare();
-                self.start_room_guess();
             }
             Step::Measure => {}
         }
@@ -616,6 +613,11 @@ impl App {
             return;
         }
         if key.modifiers.contains(KeyModifiers::ALT) {
+            return;
+        }
+        // The question `D` asked takes the next key, whatever it is.
+        if self.compare.delete_confirm.is_some() {
+            self.answer_delete_presets(key.code);
             return;
         }
         if self.overlay.is_some() {
@@ -766,7 +768,6 @@ impl App {
         self.poll_eq_bypass();
         self.poll_design();
         self.poll_saved_verify();
-        self.collect_room_guess(false);
         self.settle_room();
         match self.step {
             Step::Setup => {
@@ -853,11 +854,11 @@ impl App {
         all.get(all.len() / 2).copied()
     }
 
-    /// True while work runs in the background (a design, saved verification load, the room
-    /// guess); the screen keeps answering keys meanwhile.
+    /// True while work runs in the background (a design or saved verification load); the screen
+    /// keeps answering keys meanwhile.
     #[must_use]
     pub fn working(&self) -> bool {
-        self.designing() || self.saved_verify_job.is_some() || self.room_job.is_some()
+        self.designing() || self.saved_verify_job.is_some()
     }
 
     /// The simulator's state, when simulating: tests plug the mic in, add outputs or move

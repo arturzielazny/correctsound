@@ -1,8 +1,9 @@
 //! End-to-end tests of the unified Step 4 (`Compare`) screen: immediate predicted 5-method
 //! comparison, single-method (`v`) and full (`b`) mic verification, incremental cancel (`s`),
 //! option-keyed verification cache (`p`/`P`), live A/B audition (`l`), multi-preset install
-//! (`Space` + `a`), multi-method file & preset export (`e`), responsive layouts (`80×24` to
-//! `360×68`), and `correctsound review` reload.
+//! (`Space` + `a`) under names in the screen's order, multi-method file & preset export (`e`),
+//! deleting the presets nothing uses from the EQ host (`D`, then `y`), responsive layouts
+//! (`80×24` to `360×68`), and `correctsound review` reload.
 
 use std::time::{Duration, Instant};
 
@@ -73,6 +74,21 @@ fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
         sim_config: Some(sim_config),
         ..Options::default()
     });
+    // Presets earlier sessions left in the EQ host (from earlier versions, an earlier install
+    // and an export this session writes again), and the user's own, which look alike.
+    let earlier = [
+        "CoSo-003-01112026",
+        "CoSo-Bench-classic",
+        "CS-03-261201-01-GentlePEQ-Natural",
+        "CS-Compare-01-GentlePEQ-Natural",
+    ];
+    let users = ["Music", "CS-Rock"];
+    app.sim_state()
+        .expect("sim state")
+        .lock()
+        .expect("lock")
+        .presets
+        .extend(earlier.iter().chain(&users).map(|n| (*n).to_owned()));
 
     // Setup -> Level -> Measure -> Compare (4-step wizard).
     press(&mut app, KeyCode::Enter);
@@ -170,7 +186,7 @@ fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
         assert!(
             st.saved_presets
                 .iter()
-                .any(|(name, _)| name == "CoSo-Compare-GentlePEQ-Natural"),
+                .any(|(name, _)| name == "CS-Compare-01-GentlePEQ-Natural"),
             "expected descriptive exported preset name, got {:?}",
             st.saved_presets
                 .iter()
@@ -325,10 +341,19 @@ fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
         "second l press on same row must stop live listening"
     );
 
-    // Pick 2 methods with Space, then install both with `a`.
+    // Pick 2 methods with Space; the screen names the presets `a` installs: the number after
+    // the earlier install's, today's date, and each method's row, the highlighted one first.
     press(&mut app, KeyCode::Char(' '));
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Char(' '));
+    let (number, date) = app.compare.next_preset.expect("next preset number");
+    assert_eq!(number, 4);
+    let date = date.format("%y%m%d");
+    let tight = format!("CS-04-{date}-02-TightPEQ-Natural");
+    let gentle = format!("CS-04-{date}-01-GentlePEQ-Natural");
+    let picked = format!("a installs {tight} (autoload) + {gentle}");
+    let screen = render_size(&app, 200, 44);
+    assert!(screen.contains(&picked), "{screen}");
     press(&mut app, KeyCode::Char('a'));
     assert!(app.compare.error.is_none(), "{:?}", app.compare.error);
     let applied_name = app
@@ -337,18 +362,34 @@ fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
         .expect("primary pick installed")
         .preset_name
         .clone();
-    assert!(
-        applied_name.contains("TightPEQ-Natural"),
-        "expected descriptive installed preset name, got {applied_name}"
+    assert_eq!(applied_name, tight);
+    assert_eq!(
+        app.compare.extra_installed(),
+        [(CorrectionMethod::Classic, gentle.clone())]
     );
+    // The same picks again are already installed, and `a` says so without a second copy.
+    let screen = render_size(&app, 200, 44);
     assert!(
-        app.compare
-            .extra_installed
-            .iter()
-            .any(|n| n.contains("GentlePEQ-Natural")),
-        "expected descriptive secondary preset name, got {:?}",
-        app.compare.extra_installed
+        screen.contains(&format!("Already installed: \"{tight}\" (+ {gentle})")),
+        "{screen}"
     );
+    let presets = sim.lock().expect("lock").presets.clone();
+    press(&mut app, KeyCode::Char('a'));
+    assert_eq!(
+        app.message.as_deref(),
+        Some(format!("{tight} is already installed in EasyEffects. Nothing changed.").as_str())
+    );
+    assert_eq!(sim.lock().expect("lock").presets, presets);
+    // Other picks name the next install.
+    press(&mut app, KeyCode::Char(' '));
+    let screen = render_size(&app, 200, 44);
+    assert!(
+        screen.contains(&format!(
+            "a installs CS-05-{date}-01-GentlePEQ-Natural instead"
+        )),
+        "{screen}"
+    );
+    press(&mut app, KeyCode::Char(' '));
 
     // Reviewing that saved session opens directly on Compare and reloads all verified captures.
     let session_dir = app.session_dir().expect("session dir");
@@ -403,6 +444,75 @@ fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
         CorrectionMethod::ALL.len(),
         "stopping re-verification must not discard completed verified entries"
     );
+
+    // `D` lists every preset CorrectSound added (this session's too) except the installed one,
+    // which is loaded and loaded automatically, and asks; any key but `y` keeps them (and does
+    // nothing else), `y` deletes them. The user's own presets and the installed EQ stay.
+    let held = sim.lock().expect("lock").presets.clone();
+    assert!(
+        ["CS-Listen-", "CS-Verify-", "CS-Compare-"]
+            .iter()
+            .all(|kind| held.iter().any(|n| n.starts_with(kind))),
+        "{held:?}"
+    );
+    let mut unused: Vec<String> = held
+        .iter()
+        .filter(|n| **n != tight && !users.contains(&n.as_str()))
+        .cloned()
+        .collect();
+    unused.sort();
+    assert!(unused.contains(&gentle) && earlier.iter().all(|n| unused.iter().any(|u| u == n)));
+    press(&mut app, KeyCode::Char('D'));
+    let asked = app.compare.delete_confirm.clone().expect("D asks first");
+    assert_eq!(asked.deleted, unused);
+    assert_eq!(asked.kept, std::slice::from_ref(&tight));
+    for (cols, rows) in [(80, 24), (360, 68)] {
+        let screen = render_size(&app, cols, rows);
+        assert!(
+            screen.contains("Delete CorrectSound's presets?")
+                && screen.contains("y delete them")
+                && screen.contains(&format!("{tight} stays")),
+            "{screen}"
+        );
+    }
+    assert!(render_size(&app, 360, 68).contains(&gentle));
+    assert_eq!(
+        sim.lock().expect("lock").presets,
+        held,
+        "asking deletes nothing"
+    );
+    let cursor = app.compare.cursor;
+    press(&mut app, KeyCode::Down);
+    assert!(app.compare.delete_confirm.is_none());
+    assert_eq!(app.compare.cursor, cursor, "the answer does nothing else");
+    assert_eq!(app.message.as_deref(), Some("Nothing was deleted."));
+    assert_eq!(sim.lock().expect("lock").presets, held);
+    press(&mut app, KeyCode::Char('D'));
+    press(&mut app, KeyCode::Char('q'));
+    assert!(!app.quit, "q answers the question instead of quitting");
+    assert_eq!(sim.lock().expect("lock").presets, held);
+    press(&mut app, KeyCode::Char('D'));
+    press(&mut app, KeyCode::Char('y'));
+    assert!(app.compare.delete_confirm.is_none());
+    assert!(app.compare.error.is_none(), "{:?}", app.compare.error);
+    let st = sim.lock().expect("lock");
+    let mut left = st.presets.clone();
+    left.sort();
+    assert_eq!(left, [tight.as_str(), "CS-Rock", "Music"]);
+    assert!(st.saved_presets.is_empty());
+    assert!(st.eq.is_some(), "the installed EQ still plays");
+    drop(st);
+    assert!(app.compare.extra_installed().is_empty());
+    assert!(app.compare.exported_presets.is_empty());
+    assert_eq!(
+        app.message,
+        Some(format!(
+            "Deleted {} presets from EasyEffects. {tight} stays: it is still in use.",
+            unused.len()
+        ))
+    );
+    // The next install follows the one that is left.
+    assert_eq!(app.compare.next_preset.map(|(n, _)| n), Some(5));
 }
 
 #[test]

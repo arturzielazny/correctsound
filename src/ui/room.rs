@@ -18,10 +18,8 @@ use crate::app::App;
 use crate::app::room::{
     Derived, Field, GOOD_AGREEMENT_DB, POOR_AGREEMENT_DB, PlanView, Selected, ringing, trap_advice,
 };
-use crate::dsp::roommodel::{JUDGED_TO_HZ, Point, Room, RoomMode, Setup, TRUSTED_TO_HZ, aligned};
-
-/// The room model is drawn up to this frequency, Hz.
-const MODEL_SHOWN_TO_HZ: f64 = 120.0;
+use crate::dsp::room::SPEED_OF_SOUND;
+use crate::dsp::roommodel::{Point, Room, RoomMode, Setup, aligned};
 
 /// Width of the column of numbers and words on the right.
 const SIDE_WIDTH: u16 = 52;
@@ -29,22 +27,33 @@ const SIDE_WIDTH: u16 = 52;
 /// Draws the room screen in `area`.
 pub fn draw(frame: &mut Frame<'_>, area: Rect, app: &App, gfx: &mut Graphics) {
     let r = &app.room;
-    let Some(d) = r.shown() else {
-        let text = if r.setup().is_some() {
-            "Those dimensions are not a room (1.5–30 m, at least 1.8 m high): correct them."
-        } else {
-            "The room appears once both speakers are measured."
-        };
-        frame.render_widget(Paragraph::new(text).block(panel("Room")), area);
+    let measured = app.measure.responses[0].is_some() && app.measure.responses[1].is_some();
+    let Some(setup) = r.setup().filter(|_| measured) else {
+        frame.render_widget(
+            Paragraph::new("The room appears once both speakers are measured.")
+                .block(panel("Room")),
+            area,
+        );
         return;
     };
+    if !setup.room.is_valid() {
+        frame.render_widget(
+            Paragraph::new(
+                "Those dimensions are not a room (1.5–30 m, at least 1.8 m high): correct them.",
+            )
+            .block(panel("Room")),
+            area,
+        );
+        return;
+    }
+    let d = r.shown();
     let [left, side] =
         Layout::horizontal([Constraint::Min(40), Constraint::Length(SIDE_WIDTH)]).areas(area);
     let [top, chart_area] =
         Layout::vertical([Constraint::Percentage(64), Constraint::Min(8)]).areas(left);
     // The plan is as wide as the room's shape needs (cells are about twice as tall as
     // wide), the words take the rest.
-    let room = d.setup.room;
+    let room = d.map_or(setup.room, |d| d.setup.room);
     let max_plan = top.width / 2 + 4;
     let plan_width = ((f64::from(top.height) * 2.0 * room.width / room.length) as u16)
         .saturating_add(8)
@@ -60,8 +69,8 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, app: &App, gfx: &mut Graphics) {
     .areas(side);
     rooms(frame, rooms_area, app);
 
-    let mode = d.listed.get(r.mode).copied();
-    plan(frame, plan_area, d, mode, r.view, gfx);
+    let mode = d.and_then(|d| d.listed.get(r.mode).copied());
+    plan(frame, plan_area, setup, d, mode, r.view, gfx);
     chart(frame, chart_area, d, app, gfx);
     fields(frame, fields_area, app);
     modes(frame, modes_area, d, app);
@@ -109,7 +118,7 @@ fn side(s: &Setup) -> &'static str {
     }
 }
 
-/// The user's rooms and the guesses, the one shown marked.
+/// The user's saved rooms (and the unsaved starter when open), the one shown marked.
 fn rooms(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let r = &app.room;
     let all = r.entries();
@@ -128,11 +137,7 @@ fn rooms(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     r.yours[k],
                     r.yours_fit.get(k).copied().flatten(),
                 ),
-                Selected::Guess(k) => (
-                    format!("Guess {}", k + 1),
-                    r.guesses[k].setup,
-                    Some(r.guesses[k].agreement_db),
-                ),
+                Selected::New => ("New".to_owned(), r.draft(), None),
             };
             let room = setup.room;
             let fit = fit.map_or(String::new(), |f| format!("±{f:.1} dB"));
@@ -145,22 +150,25 @@ fn rooms(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 side(&setup)
             );
             let style = match (i == now, e) {
+                (true, Selected::New) => Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
                 (true, _) => Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
-                (false, Selected::Guess(_)) => Style::default().fg(Color::DarkGray),
+                (false, Selected::New) => Style::default().fg(Color::DarkGray),
                 (false, Selected::Yours(_)) => Style::default(),
             };
             Line::from(Span::styled(text, style))
         })
         .collect();
     frame.render_widget(
-        Paragraph::new(lines).block(panel("Rooms   g/G      size           fit   speakers")),
+        Paragraph::new(lines).block(panel("Rooms   n new   size           fit   speakers")),
         area,
     );
 }
 
-/// The numbers to correct with a tape measure.
+/// The numbers to enter with a tape measure.
 fn fields(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let r = &app.room;
     let Some(setup) = r.setup() else { return };
@@ -191,10 +199,10 @@ fn fields(frame: &mut Frame<'_>, area: Rect, app: &App) {
         })
         .collect();
     let title = match r.selected {
-        Selected::Guess(k) => format!("Guess {}: change a number to make it yours", k + 1),
+        Selected::New => "Enter your room's dimensions (saved on edit)".to_owned(),
         Selected::Yours(k) => format!("Your room {}, saved", k + 1),
     };
-    let block = panel(&title).border_style(if r.showing_guess() {
+    let block = panel(&title).border_style(if r.showing_draft() {
         Style::default().fg(Color::Yellow)
     } else {
         Style::default()
@@ -203,14 +211,54 @@ fn fields(frame: &mut Frame<'_>, area: Rect, app: &App) {
 }
 
 /// The standing waves: measured ones with how long they ring, then the strongest others.
-fn modes(frame: &mut Frame<'_>, area: Rect, d: &Derived, app: &App) {
-    let room = d.setup.room;
+/// Before a room has been entered, lists only the measured resonances with their
+/// half-wavelengths so no made-up room's modes are shown.
+fn modes(frame: &mut Frame<'_>, area: Rect, d: Option<&Derived>, app: &App) {
     let typical = app.room_reverb_s();
+    let max_rows = usize::from(area.height.saturating_sub(2));
+    let Some(d) = d else {
+        let measured = app.measured_modes();
+        let lines: Vec<Line> = if measured.is_empty() {
+            vec![Line::from(Span::styled(
+                "No long-ringing bass resonances measured.",
+                Style::default().fg(Color::DarkGray),
+            ))]
+        } else {
+            measured
+                .iter()
+                .take(max_rows)
+                .map(|m| {
+                    let half_wave = SPEED_OF_SOUND / (2.0 * m.hz);
+                    let t60 = m.t60_text().replace(" s", "");
+                    let color = if m.t60_s > 2.0 * typical {
+                        Color::LightRed
+                    } else if m.t60_s > 1.5 * typical {
+                        Color::Yellow
+                    } else {
+                        Color::Reset
+                    };
+                    Line::from(Span::styled(
+                        format!(
+                            " {:>6.1} Hz   half-wave {:>4.2} m        {t60:>8}",
+                            m.hz, half_wave
+                        ),
+                        Style::default().fg(color),
+                    ))
+                })
+                .collect()
+        };
+        frame.render_widget(
+            Paragraph::new(lines).block(panel("Measured resonances               T60 s")),
+            area,
+        );
+        return;
+    };
+    let room = d.setup.room;
     let lines: Vec<Line> = d
         .listed
         .iter()
         .enumerate()
-        .take(usize::from(area.height.saturating_sub(2)))
+        .take(max_rows)
         .map(|(i, m)| {
             let measured = d
                 .named
@@ -244,28 +292,47 @@ fn modes(frame: &mut Frame<'_>, area: Rect, d: &Derived, app: &App) {
 }
 
 /// What the model says, in sentences.
-fn advice(d: &Derived, app: &App) -> Vec<Line<'static>> {
+fn advice(d: Option<&Derived>, app: &App) -> Vec<Line<'static>> {
     let r = &app.room;
-    let s = d.setup;
     let typical = app.room_reverb_s();
     let mut lines: Vec<Line<'static>> = Vec::new();
-    if let Selected::Guess(k) = r.selected {
+    if r.showing_draft() {
         lines.push(Line::from(Span::styled(
-            format!(
-                "Guess {} of {}, from the measurement alone: about {:.1} × {:.1} m, {}. The \
-                 height and the speakers' distance from the wall are the least certain. Measure \
-                 your room and change the numbers: the guess then becomes your room, saved for \
-                 next time.",
-                k + 1,
-                r.guesses.len(),
-                s.room.length,
-                s.room.width,
-                where_speakers(&s)
-            ),
+            "Enter your room's dimensions on the right (↑/↓ choose, type metres and Enter, or \
+             ←/→ for 5 cm): length, width, height, and where the speakers and seat are. Saved \
+             for next time once you edit a number.",
             Style::default().fg(Color::Yellow),
         )));
-        lines.push(Line::from(""));
+        let measured = app.measured_modes();
+        if !measured.is_empty() {
+            let hints: Vec<String> = measured
+                .iter()
+                .take(3)
+                .map(|m| {
+                    let hz = m.hz;
+                    format!("{hz:.0} Hz ({:.1} m)", SPEED_OF_SOUND / (2.0 * hz))
+                })
+                .collect();
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Measured resonances (half-wavelengths): {}.",
+                    hints.join(", ")
+                ),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        return lines;
     }
+    let Some(d) = d else {
+        lines.push(Line::from(Span::styled(
+            "Working out the room model…",
+            Style::default().fg(Color::DarkGray),
+        )));
+        return lines;
+    };
+    let s = d.setup;
+    let band = d.band;
     let agreement: Vec<f64> = d.agreement_db.iter().flatten().copied().collect();
     let worst = agreement.iter().copied().fold(0.0, f64::max);
     if let [a, b] = agreement.as_slice() {
@@ -277,12 +344,16 @@ fn advice(d: &Derived, app: &App) -> Vec<Line<'static>> {
                 Color::Yellow,
             )
         } else {
-            ("no match: check the numbers", Color::LightRed)
+            (
+                "no match: check the numbers (or the walls are heavily damped / irregular)",
+                Color::LightRed,
+            )
         };
         lines.push(Line::from(Span::styled(
             format!(
-                "Model against your measurement below {TRUSTED_TO_HZ:.0} Hz: ±{a:.1} dB (left), \
-                 ±{b:.1} dB (right), {verdict}."
+                "Model against your measurement ({:.0}–{:.0} Hz): ±{a:.1} dB (left), \
+                 ±{b:.1} dB (right), {verdict}.",
+                band.from_hz, band.trusted_to_hz
             ),
             Style::default().fg(color),
         )));
@@ -328,9 +399,10 @@ fn advice(d: &Derived, app: &App) -> Vec<Line<'static>> {
         lines.push(Line::from(vec![
             Span::styled("Predicted: ", Style::default().add_modifier(Modifier::BOLD)),
             Span::raw(format!(
-                "{}: bass below {JUDGED_TO_HZ:.0} Hz ±{:.1} dB instead of ±{:.1} dB. Check it with \
+                "{}: bass below {:.0} Hz ±{:.1} dB instead of ±{:.1} dB. Check it with \
                  live placement (p on the measure step).",
                 capitalise(&sug.what),
+                band.judged_to_hz,
                 sug.then_db,
                 sug.now_db
             )),
@@ -340,8 +412,9 @@ fn advice(d: &Derived, app: &App) -> Vec<Line<'static>> {
     if !suggested {
         lines.push(Line::from(format!(
             "Your seat is about as even as any within 60 cm, and moving the whole setup would \
-             not help much (±{:.1} dB below {JUDGED_TO_HZ:.0} Hz).",
-            d.seat_map.at(s.seat.x, s.seat.y)
+             not help much (±{:.1} dB below {:.0} Hz).",
+            d.seat_map.at(s.seat.x, s.seat.y),
+            band.judged_to_hz
         )));
     }
     lines
@@ -393,25 +466,9 @@ fn capitalise(s: &str) -> String {
     })
 }
 
-/// Where the speakers are, in words: "the speakers in the front right corner".
-fn where_speakers(s: &Setup) -> String {
-    let mid = (s.speakers[0].y + s.speakers[1].y) / 2.0;
-    let side = if mid < s.room.width / 3.0 {
-        "left"
-    } else if mid > s.room.width * 2.0 / 3.0 {
-        "right"
-    } else {
-        ""
-    };
-    if side.is_empty() {
-        "the speakers near the middle of the wall behind them".to_owned()
-    } else {
-        format!("the speakers towards the {side} of the wall behind them")
-    }
-}
-
-/// The bass at the seat, measured and as the model has it, for the speaker in view.
-fn chart(frame: &mut Frame<'_>, area: Rect, d: &Derived, app: &App, gfx: &mut Graphics) {
+/// The bass at the seat, measured and (once a room is entered) as the model has it, for
+/// the speaker in view.
+fn chart(frame: &mut Frame<'_>, area: Rect, d: Option<&Derived>, app: &App, gfx: &mut Graphics) {
     let c = app.view_channel.min(1);
     let Some(responses) = app.measure.responses[c].as_ref() else {
         return;
@@ -428,26 +485,34 @@ fn chart(frame: &mut Frame<'_>, area: Rect, d: &Derived, app: &App, gfx: &mut Gr
         pairs.into_iter().unzip::<f64, f64, Vec<f64>, Vec<f64>>()
     };
     let (mf, md) = keep(&responses.display);
-    let predicted = &d.predicted[c];
-    let model = aligned(&responses.display, &predicted.freqs, &predicted.db);
-    // Drawn only where it can be trusted with a little to spare.
-    let (pf, pd): (Vec<f64>, Vec<f64>) = predicted
-        .freqs
-        .iter()
-        .zip(&model)
-        .filter(|(f, _)| (range.0..=MODEL_SHOWN_TO_HZ).contains(*f))
-        .map(|(f, d)| (*f, *d))
-        .unzip();
     let series = if c == 0 { Series::Left } else { Series::Right };
-    let curves = vec![
-        Curve::new("measured", series, &mf, &md),
-        Curve::new("room model", Series::Predicted, &pf, &pd),
-    ];
     let name = ["Left", "Right"][c];
+    let (pf, pd): (Vec<f64>, Vec<f64>) = if let Some(d) = d {
+        let predicted = &d.predicted[c];
+        let model = aligned(&responses.display, &predicted.freqs, &predicted.db);
+        // Drawn across the room's judged modal band with a little to spare.
+        let model_top = (d.band.judged_to_hz * 1.15).clamp(120.0, 180.0);
+        predicted
+            .freqs
+            .iter()
+            .zip(&model)
+            .filter(|(f, _)| (range.0..=model_top).contains(*f))
+            .map(|(f, d)| (*f, *d))
+            .unzip()
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let mut curves = vec![Curve::new("measured", series, &mf, &md)];
+    let title = if d.is_some() {
+        curves.push(Curve::new("room model", Series::Predicted, &pf, &pd));
+        format!("{name} speaker at your seat: measured and the room model (Tab: other speaker)")
+    } else {
+        format!("{name} speaker at your seat: measured bass (Tab: other speaker)")
+    };
     plot::draw_axes(
         frame,
         area,
-        &format!("{name} speaker at your seat: measured and the room model (Tab: other speaker)"),
+        &title,
         &curves,
         &[],
         range,
@@ -457,16 +522,20 @@ fn chart(frame: &mut Frame<'_>, area: Rect, d: &Derived, app: &App, gfx: &mut Gr
 }
 
 /// The room from above, as an image, or as coloured cells where images are not supported.
+/// When `d` is `None` (the unsaved starter room), draws only the layout outline and
+/// labels without standing-wave heat maps or trap markings.
 fn plan(
     frame: &mut Frame<'_>,
     area: Rect,
-    d: &Derived,
+    setup: Setup,
+    d: Option<&Derived>,
     mode: Option<RoomMode>,
     view: PlanView,
     gfx: &mut Graphics,
 ) {
-    let title = match (view, mode) {
-        (PlanView::Mode, Some(m)) => {
+    let title = match (d, view, mode) {
+        (None, _, _) => "Example layout (enter your room on the right)".to_owned(),
+        (Some(d), PlanView::Mode, Some(m)) => {
             let rings = d
                 .named
                 .iter()
@@ -476,29 +545,31 @@ fn plan(
                 });
             format!("{:.1} Hz, {}{rings}", m.hz, short(&m, &d.setup.room))
         }
-        _ => format!("Where to sit: bass below {JUDGED_TO_HZ:.0} Hz"),
+        (Some(d), _, _) => format!("Where to sit: bass below {:.0} Hz", d.band.judged_to_hz),
     };
     let block = panel(&title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    let shown_setup = d.map_or(setup, |d| d.setup);
     if gfx.images() {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        setup_hash(&d.setup, &mut hasher);
+        setup_hash(&shown_setup, &mut hasher);
+        d.is_some().hash(&mut hasher);
         mode.map(|m| m.order).hash(&mut hasher);
         (view == PlanView::Seats).hash(&mut hasher);
         let content = hasher.finish();
-        let d = d.clone();
+        let d = d.cloned();
         gfx.chart(
             frame,
             inner,
             "room-plan",
             content,
             move |canvas, theme, font| {
-                draw_plan(canvas, theme, font, &d, mode, view);
+                draw_plan(canvas, theme, font, shown_setup, d.as_ref(), mode, view);
             },
         );
     } else {
-        plan_cells(frame, inner, d, mode, view, gfx.theme());
+        plan_cells(frame, inner, shown_setup, d, mode, view, gfx.theme());
     }
 }
 
@@ -601,11 +672,11 @@ fn draw_plan(
     canvas: &mut Canvas,
     theme: &Theme,
     font: Option<&ab_glyph::FontVec>,
-    d: &Derived,
+    s: Setup,
+    d: Option<&Derived>,
     mode: Option<RoomMode>,
     view: PlanView,
 ) {
-    let s = d.setup;
     let room = s.room;
     let px = canvas.label();
     let side_label = format!("{:.2} m", room.length);
@@ -620,49 +691,51 @@ fn draw_plan(
         + (f64::from(canvas.h - margin_top - margin_bottom) - room.length * scale) / 2.0;
     let at = |x: f64, y: f64| ((ox + y * scale) as f32, (oy + x * scale) as f32);
 
-    // The floor, coloured.
-    let range = map_range(d);
-    let cell = (px / 3.0).max(3.0);
-    let (w_px, h_px) = ((room.width * scale) as f32, (room.length * scale) as f32);
-    let mut py = 0.0f32;
-    while py < h_px {
-        let mut pxx = 0.0f32;
-        while pxx < w_px {
-            let x = f64::from(py + cell / 2.0) / scale;
-            let y = f64::from(pxx + cell / 2.0) / scale;
-            let c = heat(
-                d,
-                (mode, view, range),
-                theme,
-                x.min(room.length),
-                y.min(room.width),
-            );
-            let (cx, cy) = at(0.0, 0.0);
-            canvas.rect(cx + pxx, cy + py, cell + 1.0, cell + 1.0, c, 1.0);
-            pxx += cell;
-        }
-        py += cell;
-    }
-
-    // A mode's silent lines, dashed.
-    if let (PlanView::Mode, Some(m)) = (view, mode) {
-        let pen = Pen::dashed(theme.muted, 0.7, 1.2, px * 0.5);
-        for k in 0..m.order[0] {
-            let x = (f64::from(k) + 0.5) * room.length / f64::from(m.order[0]);
-            canvas.line(at(x, 0.0), at(x, room.width), pen);
-        }
-        for k in 0..m.order[1] {
-            let y = (f64::from(k) + 0.5) * room.width / f64::from(m.order[1]);
-            canvas.line(at(0.0, y), at(room.length, y), pen);
-        }
-        // Where traps work: along the walls where the mode is loud.
-        for (p0, p1, v) in along_walls(&room, &m, s.seat.z) {
-            if v > 0.7 {
-                canvas.line(
-                    at(p0.0, p0.1),
-                    at(p1.0, p1.1),
-                    Pen::solid(theme.green, ((v - 0.7) / 0.3) as f32 * 0.9 + 0.1, px * 0.55),
+    if let Some(d) = d {
+        // The floor, coloured.
+        let range = map_range(d);
+        let cell = (px / 3.0).max(3.0);
+        let (w_px, h_px) = ((room.width * scale) as f32, (room.length * scale) as f32);
+        let mut py = 0.0f32;
+        while py < h_px {
+            let mut pxx = 0.0f32;
+            while pxx < w_px {
+                let x = f64::from(py + cell / 2.0) / scale;
+                let y = f64::from(pxx + cell / 2.0) / scale;
+                let c = heat(
+                    d,
+                    (mode, view, range),
+                    theme,
+                    x.min(room.length),
+                    y.min(room.width),
                 );
+                let (cx, cy) = at(0.0, 0.0);
+                canvas.rect(cx + pxx, cy + py, cell + 1.0, cell + 1.0, c, 1.0);
+                pxx += cell;
+            }
+            py += cell;
+        }
+
+        // A mode's silent lines, dashed.
+        if let (PlanView::Mode, Some(m)) = (view, mode) {
+            let pen = Pen::dashed(theme.muted, 0.7, 1.2, px * 0.5);
+            for k in 0..m.order[0] {
+                let x = (f64::from(k) + 0.5) * room.length / f64::from(m.order[0]);
+                canvas.line(at(x, 0.0), at(x, room.width), pen);
+            }
+            for k in 0..m.order[1] {
+                let y = (f64::from(k) + 0.5) * room.width / f64::from(m.order[1]);
+                canvas.line(at(0.0, y), at(room.length, y), pen);
+            }
+            // Where traps work: along the walls where the mode is loud.
+            for (p0, p1, v) in along_walls(&room, &m, s.seat.z) {
+                if v > 0.7 {
+                    canvas.line(
+                        at(p0.0, p0.1),
+                        at(p1.0, p1.1),
+                        Pen::solid(theme.green, ((v - 0.7) / 0.3) as f32 * 0.9 + 0.1, px * 0.55),
+                    );
+                }
             }
         }
     }
@@ -678,11 +751,20 @@ fn draw_plan(
     let wall_points: Vec<Option<(f32, f32)>> = corners.iter().map(|&p| Some(p)).collect();
     canvas.polyline(
         &wall_points,
-        Pen::solid(theme.foreground, 0.9, (px / 6.0).max(2.0)),
+        Pen::solid(
+            if d.is_some() {
+                theme.foreground
+            } else {
+                theme.muted
+            },
+            0.9,
+            (px / 6.0).max(2.0),
+        ),
     );
 
     // The most even seat nearby, in the seat view.
     if view == PlanView::Seats
+        && let Some(d) = d
         && let Some((bx, by, _)) = d.seat_map.best_near(s.seat.x, s.seat.y, 0.6)
     {
         let (cx, cy) = at(bx, by);
@@ -773,15 +855,22 @@ fn draw_plan(
         theme.muted,
         1.0,
     );
-    let legend: [&str; 2] = match view {
-        PlanView::Mode => [
-            "red, blue: loud, in opposite phase   dark: silent",
-            "green along the walls: where traps work",
-        ],
-        PlanView::Seats => [
-            "if you sat here: green even bass, red boomy or thin",
-            "speakers where they are · ring: best seat within 60 cm",
-        ],
+    let legend: [&str; 2] = if d.is_none() {
+        [
+            "example layout: edit any dimension on the right",
+            "standing waves, trap walls and seat map appear once entered",
+        ]
+    } else {
+        match view {
+            PlanView::Mode => [
+                "red, blue: loud, in opposite phase   dark: silent",
+                "green along the walls: where traps work",
+            ],
+            PlanView::Seats => [
+                "if you sat here: green even bass, red boomy or thin",
+                "speakers where they are · ring: best seat within 60 cm",
+            ],
+        }
     };
     let (lx, ly) = at(room.length, room.width / 2.0);
     // Smaller text when the plan is narrow, so the legend fits.
@@ -801,12 +890,12 @@ fn draw_plan(
 fn plan_cells(
     frame: &mut Frame<'_>,
     area: Rect,
-    d: &Derived,
+    s: Setup,
+    d: Option<&Derived>,
     mode: Option<RoomMode>,
     view: PlanView,
     theme: &Theme,
 ) {
-    let s = d.setup;
     let room = s.room;
     if area.width < 4 || area.height < 3 {
         return;
@@ -827,16 +916,28 @@ fn plan_cells(
             .clamp(0.0, f64::from(rows - 1)) as u16;
         (x0 + c, y0 + r)
     };
-    let range = map_range(d);
     let buf = frame.buffer_mut();
-    for r in 0..rows {
-        for c in 0..cols {
-            let x = (f64::from(r) + 0.5) / f64::from(rows) * room.length;
-            let y = (f64::from(c) + 0.5) / f64::from(cols) * room.width;
-            let color = heat(d, (mode, view, range), theme, x, y);
-            if let Some(cell) = buf.cell_mut((x0 + c, y0 + r)) {
-                cell.set_bg(color.tui());
-                cell.set_symbol(" ");
+    if let Some(d) = d {
+        let range = map_range(d);
+        for r in 0..rows {
+            for c in 0..cols {
+                let x = (f64::from(r) + 0.5) / f64::from(rows) * room.length;
+                let y = (f64::from(c) + 0.5) / f64::from(cols) * room.width;
+                let color = heat(d, (mode, view, range), theme, x, y);
+                if let Some(cell) = buf.cell_mut((x0 + c, y0 + r)) {
+                    cell.set_bg(color.tui());
+                    cell.set_symbol(" ");
+                }
+            }
+        }
+    } else {
+        let floor = mix(theme.background, theme.muted, 0.15).tui();
+        for r in 0..rows {
+            for c in 0..cols {
+                if let Some(cell) = buf.cell_mut((x0 + c, y0 + r)) {
+                    cell.set_bg(floor);
+                    cell.set_symbol(" ");
+                }
             }
         }
     }

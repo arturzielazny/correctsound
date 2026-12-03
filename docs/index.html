@@ -406,7 +406,7 @@ footer { border-top: 1px solid var(--line); padding: 40px 0 60px; color: var(--m
           <rect x="470" y="196" width="190" height="110" rx="12" fill="#1f2335" stroke="#2f3549"/>
           <text x="565" y="222" text-anchor="middle" font-weight="700">8 EasyEffects</text>
           <rect x="500" y="244" width="130" height="34" rx="7" fill="#24283b" stroke="#bb9af7"/>
-          <text x="565" y="266" text-anchor="middle" fill="#bb9af7" font-size="13" font-family="JetBrains Mono, monospace">CoSo-001.json</text>
+          <text x="565" y="266" text-anchor="middle" fill="#bb9af7" font-size="13" font-family="JetBrains Mono, monospace">CS-01-….json</text>
           <text x="565" y="298" text-anchor="middle" fill="#737aa2" font-size="12">loaded, autoloads from now on</text>
 
           <rect x="700" y="196" width="190" height="110" rx="12" fill="#1f2335" stroke="#2f3549"/>
@@ -501,7 +501,7 @@ footer { border-top: 1px solid var(--line); padding: 40px 0 60px; color: var(--m
         <div class="text">
           <div class="num">✓</div>
           <h3>Verify, install, keep or roll back</h3>
-          <p>Right on the Compare screen: <kbd>v</kbd> verifies the highlighted method (or <kbd>b</kbd> all five) by playing the sweeps again through EasyEffects — the purple line should sit on the blue prediction, with live bass decay and Mono L+R summation scores. Check one or more methods with <kbd>Space</kbd> and press <kbd>a</kbd> to back up EasyEffects, install descriptive presets (such as <code>CoSo-001-…-TightPEQ-Natural</code>), load the primary and set autoload. Then keep it (<kbd>Enter</kbd>), or <kbd>u</kbd> rolls EasyEffects back to how it was.</p>
+          <p>Right on the Compare screen: <kbd>v</kbd> verifies the highlighted method (or <kbd>b</kbd> all five) by playing the sweeps again through EasyEffects — the purple line should sit on the blue prediction, with live bass decay and Mono L+R summation scores. Check one or more methods with <kbd>Space</kbd> and press <kbd>a</kbd> to back up EasyEffects, install descriptive presets (such as <code>CS-01-261202-02-TightPEQ-Natural</code>: the install's number, the date, the method's row on the screen, the method and the target, so EasyEffects lists them in the app's order), load the primary and set autoload. The status line shows the names before you install, and says when what you picked is already installed. Then keep it (<kbd>Enter</kbd>), or <kbd>u</kbd> rolls EasyEffects back to how it was.</p>
         </div>
         <figure class="shot zoom"><img loading="lazy" src="img/7-saved-verified.png" alt="Compare screen showing the preset installed and the verification matching the prediction within 0.3 dB"></figure>
       </div>
@@ -626,20 +626,20 @@ footer { border-top: 1px solid var(--line); padding: 40px 0 60px; color: var(--m
     <p class="lede">In the bass, a room is a handful of standing waves between its walls, each loud in some places and silent in others. Which ones you hear depends on where the speakers and your seat are. CorrectSound draws your room to scale and shows them.</p>
     <div class="two" style="margin-top:30px;align-items:start">
       <div>
-        <h3 style="margin-top:0">Guess first, then measure</h3>
-        <p>From the measurement alone, CorrectSound guesses the room's floor plan and where the speakers stand: it tries the rooms whose standing waves match the resonances it heard and, in each, the layout whose predicted bass matches what the mic heard. Which corner they are in shows in the left/right balance at the lowest standing waves: a speaker near a side wall drives the side-to-side wave harder. In one real living room it found the floor plan within 2 % and the speakers in the right corner. The guesses are listed under your own rooms; change any number with a tape measure (type it, or nudge it 5 cm at a time and watch the prediction follow) and it becomes your room, saved for the next measurement and with the session.</p>
+        <h3 style="margin-top:0">Measure your room, then see what it does</h3>
+        <p>Measure your room with a tape measure and enter the numbers on the right: length, width, height, where the speakers stand and where you sit (type metres, or nudge 5 cm at a time and watch the prediction follow; <kbd>m</kbd> mirrors the setup to the other side wall). Your rooms are saved for the next measurement and with the session, and you can keep several (<kbd>n</kbd> new, <kbd>g</kbd>/<kbd>G</kbd> switch). CorrectSound compares a box model of that room against your measurement across a bass band scaled to the room's size, so the agreement score tells you how well the model fits before you act on it.</p>
         <div class="grid g2" style="margin-top:18px">
           <div class="card"><h3>Which wave is which</h3><p>Every resonance gets a name: "33 Hz: side to side, 5.24 m", "45 Hz: around all four walls". The plan shows where each is loud (red and blue, in opposite phase) and silent.</p></div>
           <div class="card"><h3>Where traps work</h3><p>A bass trap absorbs a standing wave where it is loud. The walls are marked green where that is: the side walls for one wave, the four corners for another.</p></div>
-          <div class="card"><h3>A better seat</h3><p>Press <kbd>v</kbd> for a map of how even the bass below 80 Hz would be at every seat, and the most even one within reach. It also tries moving the whole setup along the wall.</p></div>
+          <div class="card"><h3>A better seat</h3><p>Press <kbd>v</kbd> for a map of how even the bass across the room's modal band would be at every seat, and the most even one within reach. It also tries moving the whole setup along the wall.</p></div>
           <div class="card"><h3>Honest about itself</h3><p>A real room is not a perfect box, so the model is compared with your measurement first. Suggestions appear only when it matches, and you check them with live placement before moving any furniture.</p></div>
         </div>
       </div>
       <div>
         <figure class="shot zoom"><img loading="lazy" src="img/6f-room.png" alt="Room screen: the room from above with the speakers and the seat, a standing wave's loud and silent places, the measured bass against the room model, and what it means"></figure>
-        <figcaption>On the simulator's living room, 5.64 × 5.24 m with the speakers in its right-hand corner: guessed from the measurement alone as 5.65 × 5.21 m, right-hand corner, the model within 1.1 dB of the measured bass. The plan shows the standing wave that rings longest, at 69 Hz, red and blue where it is loud.</figcaption>
+        <figcaption>On the simulator's living room, 5.64 × 5.24 m with the speakers in its right-hand corner: once entered, the model matches the measured bass within ±2.8 dB (26–61 Hz). The plan shows the side-to-side standing wave at 32.7 Hz (ringing 1.6 s), red and blue where it is loud and green along the side walls where traps work.</figcaption>
         <figure class="shot zoom" style="margin-top:22px"><img loading="lazy" src="img/6g-room-seats.png" alt="Room screen in seat-map view: green where the bass would be even, red where it would be uneven"></figure>
-        <figcaption>Where to sit (<kbd>v</kbd>): each spot coloured by how even the bass below 80 Hz would be if you sat there, with the speakers where they are. Green is even, red boomy or thin; the ring marks the most even seat within 60 cm.</figcaption>
+        <figcaption>Where to sit (<kbd>v</kbd>): each spot coloured by how even the bass in the room's modal band would be if you sat there, with the speakers where they are. Green is even, red boomy or thin; the ring marks the most even seat within 60 cm.</figcaption>
       </div>
     </div>
   </div>
@@ -780,7 +780,7 @@ footer { border-top: 1px solid var(--line); padding: 40px 0 60px; color: var(--m
     </div>
 
     <h3>Try it: your room's bass resonances</h3>
-    <p>Between two parallel walls L metres apart, sound resonates at 343 / 2L Hz and its multiples. Enter your room and see where its first resonances fall. CorrectSound works this backwards: from the resonances it measures, it guesses the dimensions.</p>
+    <p>Between two parallel walls L metres apart, sound resonates at 343 / 2L Hz and its multiples. Enter your room and see where its first resonances fall. The Curiosities screen (<kbd>c</kbd>) also works this backwards, suggesting wall spacings that fit the resonances it measured.</p>
     <div class="play">
       <div class="controls">
         <label>Length, m<input id="rl" type="number" min="1" max="20" step="0.1" value="4.8"></label>
@@ -962,8 +962,9 @@ correctsound --window        # in a window of its own, drawn on the GPU</pre>
       <tr><td><kbd>↑</kbd><kbd>↓</kbd> <kbd>Space</kbd> <kbd>l</kbd></td><td>compare</td><td>highlight a method, check methods to install together, listen live at matched loudness</td></tr>
       <tr><td><kbd>t</kbd> <kbd>h</kbd> <kbd>f</kbd> <kbd>x</kbd> <kbd>d</kbd></td><td>compare</td><td>tilt, high limit, filter count, reset defaults, cycle chart view</td></tr>
       <tr><td><kbd>v</kbd> <kbd>b</kbd> <kbd>e</kbd> <kbd>u</kbd></td><td>compare</td><td>verify highlighted method / verify all five / export all five / stop audition or roll back EasyEffects</td></tr>
+      <tr><td><kbd>D</kbd> <kbd>y</kbd></td><td>compare</td><td>list the presets CorrectSound added to EasyEffects (installed, listened to, verified or exported, in this session or earlier) that nothing uses now, then delete them (any other key keeps them); the ones still in use stay (loaded, loaded automatically, or what <kbd>u</kbd> rolls back to); your own presets are not touched</td></tr>
       <tr><td><kbd>c</kbd> <kbd>w</kbd> <kbd>r</kbd> <kbd>i</kbd></td><td>after measuring</td><td>curiosities, decay waterfall, the room from above, how it works</td></tr>
-      <tr><td><kbd>↑</kbd><kbd>↓</kbd> <kbd>←</kbd><kbd>→</kbd> <kbd>[</kbd><kbd>]</kbd> <kbd>v</kbd> <kbd>g</kbd></td><td>room screen</td><td>choose a number, change it by 5 cm (or type metres and Enter), the standing wave shown, where to sit (the bass at every spot), next room on the list (<kbd>G</kbd> previous; <kbd>m</kbd> mirrors the setup to the other side wall; <kbd>x</kbd> twice deletes one of yours)</td></tr>
+      <tr><td><kbd>↑</kbd><kbd>↓</kbd> <kbd>←</kbd><kbd>→</kbd> <kbd>[</kbd><kbd>]</kbd> <kbd>v</kbd> <kbd>n</kbd> <kbd>g</kbd></td><td>room screen</td><td>choose a number, change it by 5 cm (or type metres and Enter), the standing wave shown, where to sit (the bass at every spot), start a new room, next room on the list (<kbd>G</kbd> previous; <kbd>m</kbd> mirrors the setup to the other side wall; <kbd>x</kbd> twice deletes one of yours)</td></tr>
     </table>
   </div>
 </section>

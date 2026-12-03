@@ -14,6 +14,7 @@ use crate::app::{App, CompareChart, InstallState, VerifiedEntry};
 use crate::eq::compare::{MethodScore, format_decay_pair, pick_winners, recommendation};
 use crate::eq::fit::Design;
 use crate::eq::{CorrectionMethod, FilterKind, response_db};
+use crate::platform::PresetCleanup;
 
 /// Minimum body dimensions for the full wide layout (leaderboard + stacked Resp/EQ + 38-col sidebar).
 const WIDE_MIN_COLS: u16 = 115;
@@ -106,6 +107,98 @@ pub(super) fn compare(frame: &mut Frame<'_>, area: Rect, app: &App, gfx: &mut Gr
         }
     }
     draw_sidebar(frame, side_area, app, active_method, active_verified, gfx);
+}
+
+/// The question `D` asks in place of the screen: which of CorrectSound's presets in the EQ
+/// host nothing uses, which `y` deletes, and which stay.
+pub(super) fn delete_presets(frame: &mut Frame<'_>, area: Rect, app: &App, found: &PresetCleanup) {
+    let host = app.eq_host_name();
+    let n = |count: usize, one: &str, many: &str| {
+        format!("{count} {}", if count == 1 { one } else { many })
+    };
+    // The presets, or the filter files when only they are left.
+    let (list, question) = if found.deleted.is_empty() {
+        let files = &found.filter_files;
+        let (these, them) = match files.len() {
+            1 => ("this FIR filter file".to_owned(), "it"),
+            count => (format!("these {count} FIR filter files"), "them"),
+        };
+        (
+            files,
+            format!(
+                "CorrectSound left {these} in {host}, and no preset loads {them} now. \
+                 Delete {them}?"
+            ),
+        )
+    } else {
+        let presets = &found.deleted;
+        let (these, them) = match presets.len() {
+            1 => ("this preset".to_owned(), "it"),
+            count => (format!("these {count} presets"), "them"),
+        };
+        (
+            presets,
+            format!(
+                "CorrectSound added {these} to {host}, and nothing uses {them} now. \
+                 Delete {them}?"
+            ),
+        )
+    };
+    let them = if list.len() == 1 { "it" } else { "them" };
+    let mut lines = vec![
+        Line::from(Span::styled(
+            question,
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(vec![
+            Span::styled(
+                "y",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!(" deletes {them}; any other key keeps {them}.")),
+        ]),
+        Line::from(""),
+        Line::from(
+            list.iter()
+                .flat_map(|name| {
+                    [
+                        Span::styled(name.clone(), Style::default().fg(Color::Yellow)),
+                        Span::raw("    "),
+                    ]
+                })
+                .collect::<Vec<_>>(),
+        ),
+        Line::from(""),
+    ];
+    if !found.deleted.is_empty() && !found.filter_files.is_empty() {
+        lines.push(Line::from(format!(
+            "With them go {} that CorrectSound made and no other preset loads.",
+            n(
+                found.filter_files.len(),
+                "FIR filter file",
+                "FIR filter files"
+            )
+        )));
+    }
+    let in_use = "still in use (loaded, loaded automatically, or what u rolls back to)";
+    match found.kept.as_slice() {
+        [] => {}
+        [one] => lines.push(Line::from(format!("{one} stays: it is {in_use}."))),
+        more => lines.push(Line::from(format!(
+            "{} stay: they are {in_use}.",
+            more.join(", ")
+        ))),
+    }
+    lines.push(Line::from(Span::styled(
+        "Your own presets are not touched.",
+        Style::default().fg(Color::Gray),
+    )));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(panel("Delete CorrectSound's presets?"))
+            .wrap(Wrap { trim: true }),
+        area,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -540,47 +633,64 @@ fn status_line(app: &App) -> Line<'static> {
             Style::default().fg(Color::Yellow).bold(),
         ));
     }
+    // What `a` would install now, by preset name.
+    let next = if app.can_apply() {
+        app.install_names()
+    } else {
+        Vec::new()
+    };
     if let InstallState::Installed {
         applied: a,
         options_key,
         ..
     } = &c.install
     {
-        let extra = if c.extra_installed.is_empty() {
-            String::new()
-        } else {
-            format!(" (+ {})", c.extra_installed.join(", "))
+        let extra = match c.extra_installed() {
+            [] => String::new(),
+            saved => format!(
+                " (+ {})",
+                saved
+                    .iter()
+                    .map(|(_, name)| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         };
         let auto = a
             .autoload
             .as_deref()
             .map_or(String::new(), |r| format!(" · autoload for {r}"));
-        let drift = if options_key.is_some_and(|k| k != app.design_options.tuning_key()) {
-            " · tuning changed since install (press a to update)"
+        if next.is_empty() || app.installed_as_picked() {
+            let installed = if next.is_empty() {
+                "Installed"
+            } else {
+                "Already installed:"
+            };
+            return Line::from(ok(&format!(
+                "{installed} \"{}\"{extra} in {host}{auto} — Enter keeps, u roll back",
+                a.preset_name
+            )));
+        }
+        let changed = if options_key.is_some_and(|k| k != app.design_options.tuning_key()) {
+            "tuning changed: "
         } else {
-            " — Enter keeps, u roll back"
+            ""
         };
-        return Line::from(ok(&format!(
-            "Installed \"{}\"{extra} in {host}{auto}{drift}",
-            a.preset_name
-        )));
+        return Line::from(vec![
+            ok(&format!("Installed \"{}\"{extra}", a.preset_name)),
+            Span::raw(format!(
+                " · {changed}a installs {} instead",
+                install_list(&next)
+            )),
+        ]);
     }
     if let Some(done) = c.rolled_back() {
-        return Line::from(ok(&format!("Rolled back. {done} — a installs again.")));
-    }
-    if let Some(dir) = &c.exported_dir {
-        let presets = if c.exported_presets.is_empty() {
-            String::new()
+        return Line::from(ok(&if next.is_empty() {
+            format!("Rolled back. {done} — a installs again.")
         } else {
-            format!(" + {} presets in {host}", c.exported_presets.len())
-        };
-        return Line::from(ok(&format!(
-            "Exported all {} methods to {}{presets}",
-            c.designs.len(),
-            crate::paths::tilde(dir)
-        )));
+            format!("Rolled back — a installs {}. {done}", install_list(&next))
+        }));
     }
-
     let picked: Vec<&str> = c
         .selected
         .iter()
@@ -602,15 +712,37 @@ fn status_line(app: &App) -> Line<'static> {
         } else {
             format!("{primary} (autoload) + {}", rest.join(", "))
         };
-        let action = if app.can_apply() {
-            format!("a install in {host}, l listen, v verify, Space toggle")
+        let text = if next.is_empty() {
+            format!("{list} — e export all 5, Space toggle")
         } else {
-            "e export all 5, Space toggle".to_owned()
+            format!(
+                "a installs {} · l listen, v verify, Space toggle",
+                install_list(&next)
+            )
         };
         return Line::from(vec![
             Span::styled("  Picked: ", Style::default().fg(Color::Green).bold()),
-            Span::raw(format!("{list} — {action}")),
+            Span::raw(text),
         ]);
+    }
+
+    // After exporting: what was written, and what `a` would install (before the long path).
+    if let Some(dir) = &c.exported_dir {
+        let presets = if c.exported_presets.is_empty() {
+            String::new()
+        } else {
+            format!(" + {} presets in {host}", c.exported_presets.len())
+        };
+        let install = if next.is_empty() {
+            String::new()
+        } else {
+            format!(" · a installs {}", install_list(&next))
+        };
+        return Line::from(ok(&format!(
+            "Exported all {} methods{presets}{install} · files in {}",
+            c.designs.len(),
+            crate::paths::tilde(dir)
+        )));
     }
 
     if app.can_apply() {
@@ -629,11 +761,16 @@ fn status_line(app: &App) -> Line<'static> {
         } else {
             "all 5 verified · B re-verify".to_owned()
         };
+        let text = match next.as_slice() {
+            [] => format!("l listen live · {verify_hint} · Space pick · a install"),
+            _ => format!(
+                "a installs {} · l listen live · {verify_hint} · Space pick",
+                install_list(&next)
+            ),
+        };
         Line::from(vec![
             Span::styled("  Next: ", Style::default().fg(ACCENT).bold()),
-            Span::raw(format!(
-                "l listen live · {verify_hint} · Space pick · a install"
-            )),
+            Span::raw(text),
         ])
     } else {
         let where_saved = app
@@ -646,6 +783,19 @@ fn status_line(app: &App) -> Line<'static> {
                 "no EQ host running — ↑/↓ compare · e export all 5{where_saved}"
             )),
         ])
+    }
+}
+
+/// The presets `a` would install, the one it loads first (and, with more than one, sets to
+/// load automatically): "CS-07-…-02-TightPEQ-Natural (autoload) + CS-07-…-01-GentlePEQ-Natural".
+fn install_list(names: &[(CorrectionMethod, String)]) -> String {
+    match names {
+        [] => String::new(),
+        [(_, one)] => one.clone(),
+        [(_, first), rest @ ..] => {
+            let rest: Vec<&str> = rest.iter().map(|(_, name)| name.as_str()).collect();
+            format!("{first} (autoload) + {}", rest.join(" + "))
+        }
     }
 }
 

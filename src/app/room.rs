@@ -1,16 +1,15 @@
-//! The room screen's state and keys: the room and where the speakers and the seat are (guessed
-//! from the measurement, or entered with a tape measure), and what the room model says
-//! about them ([`crate::dsp::roommodel`]): which standing wave each measured resonance is,
-//! how well the model reproduces the measurement, where traps would work, and whether
-//! another seat or another place for the whole setup would sound more even.
+//! The room screen's state and keys: the room and where the speakers and the seat are (entered
+//! with a tape measure and saved), and what the room model says about them
+//! ([`crate::dsp::roommodel`]): which standing wave each measured resonance is, how well the
+//! model reproduces the measurement, where traps would work, and whether another seat or
+//! another place for the whole setup would sound more even.
 
 use super::keys::KeyCode;
 use super::{App, Overlay, measure};
 use crate::analysis::Responses;
-use crate::dsp::modes::Mode;
+use crate::dsp::modes::{BassSpectrum, Mode};
 use crate::dsp::roommodel::{
-    self, Evidence, FROM_HZ, Guess, JUDGED_TO_HZ, Model, Point, RoomMode, SeatMap, Setup, grid,
-    unevenness_db,
+    self, BassBand, Model, Point, Room, RoomMode, SeatMap, Setup, grid, unevenness_db,
 };
 use crate::dsp::spectrum::Response;
 
@@ -19,8 +18,17 @@ use crate::dsp::spectrum::Response;
 pub enum Selected {
     /// One of the user's own rooms, entered with a tape measure (saved).
     Yours(usize),
-    /// One of the rooms and layouts that explain the measurement, best first.
-    Guess(usize),
+    /// A new unsaved room waiting for the user's dimensions.
+    New,
+}
+
+/// Starter dimensions shown until the user enters their own room.
+fn default_draft() -> Setup {
+    Setup::typical(Room {
+        length: 4.0,
+        width: 3.5,
+        height: 2.5,
+    })
 }
 
 /// What the plan shows over the room.
@@ -199,7 +207,7 @@ pub struct Named {
 pub struct Suggestion {
     /// What to do, in words: "sit 20 cm further back and 30 cm to the left".
     pub what: String,
-    /// The bass below [`JUDGED_TO_HZ`] now and after, as unevenness, dB.
+    /// The bass across the room's judged modal band now and after, as unevenness, dB.
     pub now_db: f64,
     pub then_db: f64,
 }
@@ -209,12 +217,14 @@ pub struct Suggestion {
 pub struct Derived {
     pub setup: Setup,
     pub model: Model,
-    /// How far the model is from each speaker's measurement below 60 Hz, dB.
+    /// Comparison and seat-map frequency bands scaled to `setup.room` and the speakers' roll-off.
+    pub band: BassBand,
+    /// How far the model is from each speaker's measurement across `band`, dB.
     pub agreement_db: [Option<f64>; 2],
     /// The measured resonances, named.
     pub named: Vec<Named>,
     /// The modes listed, lowest first: the measured ones, then the strongest others below
-    /// [`JUDGED_TO_HZ`].
+    /// `band.judged_to_hz`.
     pub listed: Vec<RoomMode>,
     pub seat_map: SeatMap,
     /// The model's bass at the seat for each speaker, dB, on its frequency grid.
@@ -245,13 +255,12 @@ const MAP_STEP_M: f64 = 0.1;
 pub struct RoomState {
     /// The user's own rooms, as entered (saved in the config).
     pub yours: Vec<Setup>,
-    /// How well each of [`Self::yours`] explains the measurement ([`roommodel::agreement_db`],
-    /// both speakers), once worked out.
+    /// How well each of [`Self::yours`] explains the measurement, once worked out.
     pub yours_fit: Vec<Option<f64>>,
-    /// Rooms and layouts that explain the measurement, best first.
-    pub guesses: Vec<Guess>,
-    /// Measurement generation the guesses (and `yours_fit`) were worked out from.
-    guessed_from: u64,
+    /// Measurement generation `yours_fit` was worked out from.
+    fit_from: u64,
+    /// Unsaved starter room shown before the user enters their first room (or after `n`).
+    draft: Setup,
     pub selected: Selected,
     pub field: usize,
     /// A number being typed into the selected field.
@@ -273,9 +282,9 @@ impl Default for RoomState {
         Self {
             yours: Vec::new(),
             yours_fit: Vec::new(),
-            guesses: Vec::new(),
-            guessed_from: 0,
-            selected: Selected::Guess(0),
+            fit_from: 0,
+            draft: default_draft(),
+            selected: Selected::New,
             field: 0,
             typing: String::new(),
             mode: 0,
@@ -291,29 +300,16 @@ impl Default for RoomState {
 /// What the room screen needs from the measurement.
 pub struct Measured<'a> {
     pub responses: [&'a Responses; 2],
-    /// Every measurement's modes, each speaker's positions in turn.
-    pub per_measurement: Vec<&'a [Mode]>,
     /// Each speaker's modes, merged over its positions.
     pub merged: Vec<Mode>,
-    /// The left speaker's level against the right one's at the lowest modes, `(Hz, dB)`.
-    pub balance: Vec<(f64, f64)>,
-    /// Measured simultaneous `L+R` summation gain at the lowest modes, `(Hz, dB)`.
-    pub mono_sum: Vec<(f64, f64)>,
-    /// Direct-path distance difference `d_right − d_left` (m) at Position 1 from timing chirp.
-    pub lr_distance_diff_m: Option<f64>,
+    /// Deduplicated frequencies of `merged`, ascending, Hz.
+    pub modes_hz: Vec<f64>,
+    /// Matched `(left, right)` high-resolution bass spectra per mic position.
+    pub pairs: Vec<(&'a BassSpectrum, &'a BassSpectrum)>,
+    /// Position 1 `(left, right, both)` bass spectra when a simultaneous `L+R` sweep ran.
+    pub pos1_mono: Option<(&'a BassSpectrum, &'a BassSpectrum, &'a BassSpectrum)>,
     /// The room's typical reverberation time, s.
     pub typical_t60_s: f64,
-}
-
-impl Measured<'_> {
-    fn evidence(&self) -> Evidence<'_> {
-        Evidence {
-            responses: [&self.responses[0].display, &self.responses[1].display],
-            balance: &self.balance,
-            mono_sum: &self.mono_sum,
-            lr_distance_diff_m: self.lr_distance_diff_m,
-        }
-    }
 }
 
 impl RoomState {
@@ -325,9 +321,10 @@ impl RoomState {
             yours.insert(0, s);
         }
         self.yours_fit = vec![None; yours.len()];
+        self.fit_from = 0;
         self.yours = yours;
         self.selected = if self.yours.is_empty() {
-            Selected::Guess(0)
+            Selected::New
         } else {
             Selected::Yours(0)
         };
@@ -335,28 +332,24 @@ impl RoomState {
 
     /// Drops everything derived from the previous measurement while keeping the user's rooms.
     pub fn invalidate_measurement(&mut self) {
-        self.guesses.clear();
-        self.guessed_from = 0;
+        self.fit_from = 0;
         self.yours_fit.fill(None);
         self.derived = None;
         self.derived_from = 0;
         self.mode = 0;
         self.delete_armed = None;
         self.selected = if self.yours.is_empty() {
-            Selected::Guess(0)
+            Selected::New
         } else {
             Selected::Yours(0)
         };
     }
 
-    /// Works out the guesses once per measurement generation, and how well the user's rooms
-    /// explain the measurement.
-    pub fn guess(&mut self, generation: u64, m: &Measured<'_>) {
-        if self.guessed_from != generation || self.guesses.is_empty() {
-            let heard = roommodel::heard_resonances(&m.per_measurement);
-            self.guesses = roommodel::guess(&heard, m.evidence(), &m.merged, m.typical_t60_s);
-            self.guessed_from = generation;
-            self.yours_fit.fill(None);
+    /// Works out how well each of the user's saved rooms explains measurement `generation`.
+    pub fn fit_yours(&mut self, generation: u64, m: &Measured<'_>) {
+        if self.fit_from != generation {
+            self.yours_fit = vec![None; self.yours.len()];
+            self.fit_from = generation;
         }
         if self.yours_fit.len() != self.yours.len() {
             self.yours_fit = vec![None; self.yours.len()];
@@ -381,17 +374,19 @@ impl RoomState {
         }
     }
 
-    /// True when the guesses belong to measurement `generation`.
-    #[must_use]
-    pub fn guessed_for(&self, generation: u64) -> bool {
-        self.guessed_from == generation && !self.guesses.is_empty()
+    /// Starts a fresh unsaved room so the user can enter a new space without overwriting
+    /// existing saved rooms.
+    pub fn new_room(&mut self) {
+        self.draft = default_draft();
+        self.selected = Selected::New;
+        self.typing.clear();
+        self.delete_armed = None;
     }
 
-    /// Takes guesses worked out elsewhere (in the background) for measurement `generation`.
-    pub fn set_guesses(&mut self, generation: u64, guesses: Vec<Guess>) {
-        self.guesses = guesses;
-        self.guessed_from = generation;
-        self.yours_fit.fill(None);
+    /// The unsaved starter room.
+    #[must_use]
+    pub fn draft(&self) -> Setup {
+        self.draft
     }
 
     /// The room shown.
@@ -399,23 +394,24 @@ impl RoomState {
     pub fn setup(&self) -> Option<Setup> {
         match self.selected {
             Selected::Yours(i) => self.yours.get(i).copied(),
-            Selected::Guess(i) => self.guesses.get(i).map(|g| g.setup),
+            Selected::New => Some(self.draft),
         }
     }
 
-    /// True when the room shown is a guess, not one of the user's.
+    /// True when showing the unsaved starter room rather than a saved room of the user's.
     #[must_use]
-    pub fn showing_guess(&self) -> bool {
-        matches!(self.selected, Selected::Guess(_))
+    pub fn showing_draft(&self) -> bool {
+        matches!(self.selected, Selected::New)
     }
 
-    /// Everything on the list, in order: the user's rooms, then the guesses.
+    /// Everything on the list: the user's saved rooms, plus the unsaved starter when open.
     #[must_use]
     pub fn entries(&self) -> Vec<Selected> {
-        (0..self.yours.len())
-            .map(Selected::Yours)
-            .chain((0..self.guesses.len()).map(Selected::Guess))
-            .collect()
+        let mut all: Vec<Selected> = (0..self.yours.len()).map(Selected::Yours).collect();
+        if self.showing_draft() || all.is_empty() {
+            all.push(Selected::New);
+        }
+        all
     }
 
     /// Shows the next (`step` 1) or previous (−1) room on the list.
@@ -431,13 +427,12 @@ impl RoomState {
         self.delete_armed = None;
     }
 
-    /// The room to change: the user's room shown, or, when a guess is shown, a new room of
-    /// the user's starting from it. Returns the room and whether it is new.
+    /// The room to change: the user's room shown, or, when on the unsaved starter, a new saved
+    /// room created from it. Returns the room and whether it is newly saved.
     fn editable(&mut self) -> Option<(&mut Setup, bool)> {
         let mut new = false;
-        if let Selected::Guess(i) = self.selected {
-            let g = self.guesses.get(i)?.setup;
-            self.yours.push(g);
+        if self.selected == Selected::New {
+            self.yours.push(self.draft);
             self.yours_fit.push(None);
             self.selected = Selected::Yours(self.yours.len() - 1);
             new = true;
@@ -459,8 +454,7 @@ impl RoomState {
         Field::ALL[self.field.min(Field::ALL.len() - 1)]
     }
 
-    /// Changes the selected field by `delta` m; true when that made a new room of the
-    /// user's from a guess.
+    /// Changes the selected field by `delta` m; true when that saved a new room from the starter.
     pub fn nudge(&mut self, delta: f64) -> bool {
         let field = self.selected_field();
         self.editable().is_some_and(|(s, new)| {
@@ -470,8 +464,7 @@ impl RoomState {
         })
     }
 
-    /// Mirrors the setup to the other side of the room; true when that made a new room of
-    /// the user's from a guess.
+    /// Mirrors the setup to the other side of the room; true when that saved a new room.
     pub fn mirror(&mut self) -> bool {
         self.editable().is_some_and(|(s, new)| {
             *s = mirrored(s);
@@ -479,8 +472,7 @@ impl RoomState {
         })
     }
 
-    /// Applies the number typed; `Ok(true)` when that made a new room of the user's from a
-    /// guess.
+    /// Applies the number typed; `Ok(true)` when that saved a new room from the starter.
     ///
     /// # Errors
     ///
@@ -502,7 +494,7 @@ impl RoomState {
     /// happened, for the user.
     pub fn delete(&mut self) -> String {
         let Selected::Yours(i) = self.selected else {
-            return "Guesses cannot be deleted: they come from the measurement.".to_owned();
+            return "This room has not been saved yet.".to_owned();
         };
         if self.delete_armed != Some(i) {
             self.delete_armed = Some(i);
@@ -513,7 +505,7 @@ impl RoomState {
         self.delete_armed = None;
         self.changed = true;
         self.selected = if self.yours.is_empty() {
-            Selected::Guess(0)
+            Selected::New
         } else {
             Selected::Yours(i.min(self.yours.len() - 1))
         };
@@ -525,9 +517,13 @@ impl RoomState {
         std::mem::take(&mut self.changed)
     }
 
-    /// The model's view of the current setup, worked out again only when it or the
-    /// measurement changed.
+    /// The model's view of the current saved room, worked out again only when it or the
+    /// measurement changed. Returns `None` while showing the unsaved starter room so made-up
+    /// dimensions are never presented as the user's acoustics.
     pub fn derived(&mut self, generation: u64, m: &Measured<'_>) -> Option<&Derived> {
+        if self.showing_draft() {
+            return None;
+        }
         let setup = self.setup()?;
         if !setup.room.is_valid() {
             self.derived = None;
@@ -562,15 +558,21 @@ impl RoomState {
     /// The last [`Self::derived`], without working anything out (for drawing).
     #[must_use]
     pub fn current(&self) -> Option<&Derived> {
+        if self.showing_draft() {
+            return None;
+        }
         self.derived
             .as_ref()
             .filter(|d| Some(d.setup) == self.setup())
     }
 
     /// What to draw: [`Self::current`], or while a key's change is worked out (once per
-    /// frame, so a frame can come first) the last one, if the new setup is a room at all.
+    /// frame, so a frame can come first) the last one, if the new setup is a saved room at all.
     #[must_use]
     pub fn shown(&self) -> Option<&Derived> {
+        if self.showing_draft() {
+            return None;
+        }
         self.current().or_else(|| {
             self.derived
                 .as_ref()
@@ -582,6 +584,7 @@ impl RoomState {
 /// Works out everything the model says about `setup`.
 fn derive(setup: Setup, m: &Measured<'_>) -> Derived {
     let model = Model::new(setup.room, &m.merged, m.typical_t60_s);
+    let band = setup.room.bass_band();
     let agreement_db = [0, 1].map(|c| {
         Some(roommodel::agreement_db(
             &m.responses[c].display,
@@ -606,7 +609,7 @@ fn derive(setup: Setup, m: &Measured<'_>) -> Derived {
     let mut others: Vec<RoomMode> = model
         .modes
         .iter()
-        .filter(|md| md.hz <= JUDGED_TO_HZ && !listed.iter().any(|l| l.order == md.order))
+        .filter(|md| md.hz <= band.judged_to_hz && !listed.iter().any(|l| l.order == md.order))
         .copied()
         .collect();
     others
@@ -620,7 +623,7 @@ fn derive(setup: Setup, m: &Measured<'_>) -> Derived {
     listed.dedup_by(|a, b| a.order == b.order);
 
     let seat_map = model.seat_map(&setup, MAP_STEP_M);
-    let freqs = grid(FROM_HZ / 1.5, 160.0);
+    let freqs = grid(band.from_hz / 1.5, (band.judged_to_hz * 1.25).max(160.0));
     let predicted = [0, 1].map(|c| Response {
         freqs: freqs.clone(),
         db: model.level_db(
@@ -631,15 +634,23 @@ fn derive(setup: Setup, m: &Measured<'_>) -> Derived {
         ),
     });
     let seat = seat_suggestion(&setup, &seat_map);
-    let shift = shift_suggestion(&setup, &model);
-    let balance_error_db = roommodel::balance_error_db(&model, &setup, &m.balance);
-    let mono_sum_error_db = roommodel::mono_sum_error_db(&model, &setup, &m.mono_sum);
+    let shift = shift_suggestion(&setup, &model, band);
+    let balance = roommodel::left_right_balance(&m.pairs, &m.modes_hz, band.balance_to_hz);
+    let mono_sum = m
+        .pos1_mono
+        .map(|(bl, br, bb)| {
+            roommodel::mono_sum_at_modes(bl, br, bb, &m.modes_hz, band.trusted_to_hz)
+        })
+        .unwrap_or_default();
+    let balance_error_db = roommodel::balance_error_db(&model, &setup, &balance);
+    let mono_sum_error_db = roommodel::mono_sum_error_db(&model, &setup, &mono_sum);
     Derived {
         balance_error_db,
-        balance: m.balance.clone(),
+        balance,
         mono_sum_error_db,
         setup,
         model,
+        band,
         agreement_db,
         named,
         listed,
@@ -691,8 +702,8 @@ fn seat_suggestion(setup: &Setup, map: &SeatMap) -> Option<Suggestion> {
 
 /// The best place for the whole setup (speakers and seat together, as they are): moved
 /// along the wall behind the speakers, and out from it.
-fn shift_suggestion(setup: &Setup, model: &Model) -> Option<Suggestion> {
-    let freqs = grid(FROM_HZ, JUDGED_TO_HZ);
+fn shift_suggestion(setup: &Setup, model: &Model, band: BassBand) -> Option<Suggestion> {
+    let freqs = grid(band.from_hz, band.judged_to_hz);
     let room = setup.room;
     let judge = |s: &Setup| {
         let db = model.level_db(&s.speakers, s.seat, &freqs, 0.0);
@@ -778,19 +789,32 @@ pub fn trap_advice(mode: &RoomMode) -> &'static str {
 // ----- the step's keys and background work -----
 
 impl App {
+    /// Measured bass resonances merged across both speakers and deduplicated in frequency,
+    /// ascending, for listing before a room has been entered.
+    #[must_use]
+    pub fn measured_modes(&self) -> Vec<Mode> {
+        let mut measured: Vec<Mode> = self
+            .measure
+            .positions
+            .iter()
+            .flat_map(|runs| {
+                let all: Vec<&[Mode]> = runs.iter().map(|a| a.modes.as_slice()).collect();
+                crate::dsp::modes::merge(&all)
+            })
+            .collect();
+        measured.sort_by(|a, b| a.hz.total_cmp(&b.hz));
+        measured.dedup_by(|a, b| (a.hz / b.hz).log2().abs() < 1.0 / 40.0);
+        measured
+    }
+
     /// What the room screen needs from the measurement, when both speakers are measured.
-    pub(super) fn room_measured(
-        measure: &measure::MeasureState,
+    pub(super) fn room_measured<'a>(
+        measure: &'a measure::MeasureState,
         typical_t60_s: f64,
-    ) -> Option<Measured<'_>> {
+    ) -> Option<Measured<'a>> {
         let [Some(l), Some(r)] = &measure.responses else {
             return None;
         };
-        let per_measurement: Vec<&[crate::dsp::modes::Mode]> = measure
-            .positions
-            .iter()
-            .flat_map(|runs| runs.iter().map(|a| a.modes.as_slice()))
-            .collect();
         let merged: Vec<crate::dsp::modes::Mode> = measure
             .positions
             .iter()
@@ -800,12 +824,7 @@ impl App {
                 crate::dsp::modes::merge(&all)
             })
             .collect();
-        // The left/right balance at each low mode, from the mic positions both speakers
-        // were measured from.
-        let pairs: Vec<(
-            &crate::dsp::modes::BassSpectrum,
-            &crate::dsp::modes::BassSpectrum,
-        )> = measure.positions[0]
+        let pairs: Vec<(&BassSpectrum, &BassSpectrum)> = measure.positions[0]
             .iter()
             .zip(&measure.positions[1])
             .filter_map(|(a, b)| Some((a.bass.as_ref()?, b.bass.as_ref()?)))
@@ -813,107 +832,30 @@ impl App {
         let mut modes_hz: Vec<f64> = merged.iter().map(|m| m.hz).collect();
         modes_hz.sort_by(f64::total_cmp);
         modes_hz.dedup_by(|a, b| (*a / *b).log2().abs() < 1.0 / 40.0);
-        let balance = crate::dsp::roommodel::left_right_balance(&pairs, &modes_hz);
-        let mono_sum = match (
+        let pos1_mono = match (
             measure.positions[0].first().and_then(|a| a.bass.as_ref()),
             measure.positions[1].first().and_then(|a| a.bass.as_ref()),
             measure.both.as_ref().and_then(|(a, _)| a.bass.as_ref()),
         ) {
-            (Some(bl), Some(br), Some(bb)) => {
-                crate::dsp::roommodel::mono_sum_at_modes(bl, br, bb, &modes_hz)
-            }
-            _ => Vec::new(),
-        };
-        let lr_distance_diff_m = match (measure.positions[0].first(), measure.positions[1].first())
-        {
-            (Some(al), Some(ar)) => crate::dsp::sweep::lr_delay_samples(al, ar).map(|dt| {
-                dt / f64::from(crate::dsp::SAMPLE_RATE) * crate::dsp::room::SPEED_OF_SOUND
-            }),
+            (Some(bl), Some(br), Some(bb)) => Some((bl, br, bb)),
             _ => None,
         };
         Some(Measured {
             responses: [l, r],
-            per_measurement,
             merged,
-            balance,
-            mono_sum,
-            lr_distance_diff_m,
+            modes_hz,
+            pairs,
+            pos1_mono,
             typical_t60_s,
         })
     }
 
-    /// Starts guessing the room in the background as soon as there is a measurement, so the
-    /// room screen opens at once: guessing tries hundreds of layouts in each candidate room.
-    pub(super) fn start_room_guess(&mut self) {
-        if self.room_job.is_some() {
-            return;
-        }
-        let typical = self.room_reverb_s();
-        let generation = self.measure.generation;
-        let Some(m) = Self::room_measured(&self.measure, typical) else {
-            return;
-        };
-        if self.room.guessed_for(generation) {
-            return;
-        }
-        let heard = roommodel::heard_resonances(&m.per_measurement);
-        let responses = [
-            m.responses[0].display.clone(),
-            m.responses[1].display.clone(),
-        ];
-        let (balance, mono_sum, lr_distance_diff_m, merged) = (
-            m.balance.clone(),
-            m.mono_sum.clone(),
-            m.lr_distance_diff_m,
-            m.merged.clone(),
-        );
-        self.room_job = Some(crate::background::spawn(move || {
-            let evidence = Evidence {
-                responses: [&responses[0], &responses[1]],
-                balance: &balance,
-                mono_sum: &mono_sum,
-                lr_distance_diff_m,
-            };
-            (
-                generation,
-                roommodel::guess(&heard, evidence, &merged, typical),
-            )
-        }));
-    }
-
-    /// Takes the background guesses when they are ready (waiting for them with `wait`), and
-    /// works out what the room screen shows first, so it opens without delay.
-    pub(super) fn collect_room_guess(&mut self, wait: bool) {
-        let Some(job) = &self.room_job else { return };
-        let got = if wait {
-            crate::background::wait(job)
-        } else {
-            match job.try_recv() {
-                Ok(g) => Some(g),
-                Err(std::sync::mpsc::TryRecvError::Empty) => return,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
-            }
-        };
-        self.room_job = None;
-        if let Some((generation, guesses)) = got
-            && generation == self.measure.generation
-        {
-            self.room.set_guesses(generation, guesses);
-            if !wait {
-                self.refresh_room();
-            }
-        }
-    }
-
     /// Brings the room screen up to date with the measurement and the setup.
     pub(super) fn refresh_room(&mut self) {
-        if self.room_job.is_some() {
-            self.collect_room_guess(true);
-        }
         let typical = self.room_reverb_s();
         let generation = self.measure.generation;
         if let Some(m) = Self::room_measured(&self.measure, typical) {
-            self.room.guess(generation, &m);
+            self.room.fit_yours(generation, &m);
             let _ = self.room.derived(generation, &m);
         }
     }
@@ -953,7 +895,7 @@ impl App {
                 let delta = if code == KeyCode::Left { -0.05 } else { 0.05 };
                 if r.nudge(delta) {
                     self.message = Some(format!(
-                        "Changing a guess makes it your room {}: saved, and kept for next time.",
+                        "Saved as your room {} (kept for next time).",
                         r.yours.len()
                     ));
                 }
@@ -961,11 +903,17 @@ impl App {
             KeyCode::Char(c @ ('0'..='9' | '.' | ',')) => r.typing.push(c),
             // A minus starts a number: the seat left of centre.
             KeyCode::Char('-') if r.typing.is_empty() => r.typing.push('-'),
+            KeyCode::Char('n') if r.typing.is_empty() => {
+                r.new_room();
+                self.message = Some(
+                    "New room: enter your dimensions (↑/↓ choose, type metres and Enter).".into(),
+                );
+            }
             KeyCode::Char('m') if r.typing.is_empty() => {
                 let new = r.mirror();
                 self.message = Some(if new {
                     format!(
-                        "Mirrored to the other side wall: your room {}, saved.",
+                        "Mirrored to the other side wall: saved as your room {}.",
                         r.yours.len()
                     )
                 } else {
@@ -978,7 +926,7 @@ impl App {
             KeyCode::Enter => match r.apply_typed() {
                 Ok(true) => {
                     self.message = Some(format!(
-                        "Changing a guess makes it your room {}: saved, and kept for next time.",
+                        "Saved as your room {} (kept for next time).",
                         r.yours.len()
                     ));
                 }
@@ -1032,7 +980,7 @@ impl App {
         }
         self.config.rooms.clone_from(&self.room.yours);
         self.config.save();
-        let shown = self.room.setup().filter(|_| !self.room.showing_guess());
+        let shown = self.room.setup().filter(|_| !self.room.showing_draft());
         if let Some(session) = &self.session
             && let Ok(mut info) = session.load_info()
             && info.room != shown
@@ -1086,7 +1034,7 @@ mod tests {
         ] {
             assert!((f.get(&s) - v).abs() < 1e-9, "{f:?}: {}", f.get(&s));
         }
-        // A guess 3 m wide corrected to 5.24 m: the setup stays in its corner, together.
+        // A 3 m wide room widened to 5.24 m: the setup stays in its corner, together.
         let mut narrow = s;
         narrow.room.width = 3.0;
         shift_sideways(&mut narrow, 3.0 - 5.24);
@@ -1131,29 +1079,15 @@ mod tests {
         }
     }
 
-    fn guess_of(setup: Setup) -> Guess {
-        Guess {
-            setup,
-            agreement_db: 2.0,
-            balance_error_db: None,
-            mono_sum_error_db: None,
-        }
-    }
-
     #[test]
-    fn editing_a_guess_makes_a_room_of_your_own() {
-        let mut r = RoomState {
-            guesses: vec![guess_of(setup())],
-            ..RoomState::default()
-        };
-        assert!(r.showing_guess());
+    fn editing_the_starter_saves_your_room() {
+        let mut r = RoomState::default();
+        assert!(r.showing_draft());
         r.field = 2;
         r.typing = "2,65".into();
         assert_eq!(r.apply_typed(), Ok(true));
         assert_eq!(r.selected, Selected::Yours(0));
         assert_eq!(r.setup().expect("set").room.height, 2.65);
-        // The guess itself is untouched.
-        assert_eq!(r.guesses[0].setup.room.height, 2.7);
         assert!(r.take_changed());
         assert!(!r.take_changed());
         // Editing your room again changes it, without making another.
@@ -1164,35 +1098,39 @@ mod tests {
     }
 
     #[test]
-    fn the_list_holds_your_rooms_then_the_guesses() {
-        let mut r = RoomState {
-            guesses: vec![guess_of(setup()), guess_of(setup())],
-            ..RoomState::default()
-        };
+    fn managing_multiple_saved_rooms_and_new_drafts() {
+        let mut r = RoomState::default();
         let mine = Setup::typical(Room {
             length: 4.0,
             width: 3.5,
             height: 2.5,
         });
-        r.load(vec![mine], None);
+        let second = Setup::typical(Room {
+            length: 5.64,
+            width: 5.24,
+            height: 2.7,
+        });
+        r.load(vec![mine, second], None);
         assert_eq!(r.selected, Selected::Yours(0));
-        assert_eq!(
-            r.entries(),
-            vec![Selected::Yours(0), Selected::Guess(0), Selected::Guess(1)]
-        );
+        assert_eq!(r.entries(), vec![Selected::Yours(0), Selected::Yours(1)]);
         r.step(1);
-        assert_eq!(r.selected, Selected::Guess(0));
-        r.step(-1);
-        r.step(-1);
-        assert_eq!(r.selected, Selected::Guess(1));
-        // Deleting takes two presses, and only your own rooms.
-        assert!(r.delete().contains("cannot"));
+        assert_eq!(r.selected, Selected::Yours(1));
+        r.step(1);
+        assert_eq!(r.selected, Selected::Yours(0));
+        // Starting a new room opens an unsaved draft that cannot be deleted.
+        r.new_room();
+        assert_eq!(r.selected, Selected::New);
+        assert!(r.delete().contains("not been saved"));
+        // Deleting a saved room takes two presses; deleting the last returns to the starter draft.
         r.selected = Selected::Yours(0);
         assert!(r.delete().contains("again"));
-        assert!(r.yours.len() == 1);
+        assert_eq!(r.yours.len(), 2);
+        assert!(r.delete().contains("Deleted"));
+        assert_eq!(r.yours.len(), 1);
+        assert!(r.delete().contains("again"));
         assert!(r.delete().contains("Deleted"));
         assert!(r.yours.is_empty());
-        assert_eq!(r.selected, Selected::Guess(0));
+        assert_eq!(r.selected, Selected::New);
     }
 
     #[test]

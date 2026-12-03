@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 
-use super::{Applied, Device, Devices, EqHost, GainSetting, InputGain, Job, Routing, System};
+use super::{
+    Applied, Device, Devices, EqHost, GainSetting, InputGain, Job, PresetCleanup, Routing, System,
+};
 use crate::audio::{AudioBackend, Route};
 use crate::eq::EqSet;
 
@@ -68,6 +70,21 @@ impl Linux {
             },
             autoload: None,
         })
+    }
+
+    /// The presets that deleting unused ones must keep, besides those EasyEffects' files
+    /// name: the one a roll-back loads again, and the one the running EasyEffects has loaded
+    /// (its settings file can lag behind).
+    fn presets_to_keep(&self) -> Vec<String> {
+        let mut keep: Vec<String> = self
+            .before_apply
+            .iter()
+            .flat_map(|b| b.preset.clone())
+            .collect();
+        if easyeffects::running() {
+            keep.extend(easyeffects::last_output_preset());
+        }
+        keep
     }
 }
 
@@ -277,7 +294,7 @@ impl System for Linux {
     fn apply_eq(
         &mut self,
         eq: &EqSet,
-        preset_tag: &str,
+        name: &str,
         backup_parent: &Path,
         sink: &Device,
     ) -> Result<Applied> {
@@ -292,7 +309,7 @@ impl System for Linux {
         let before = self.take_or_capture_before()?;
         let (applied, file) = match easyeffects::apply(
             eq,
-            preset_tag,
+            name,
             backup_parent,
             target.as_ref(),
             before.autoload.as_ref(),
@@ -364,5 +381,26 @@ impl System for Linux {
         crate::restore::forget("easyeffects-bypass");
         crate::restore::forget("easyeffects-temp");
         Ok(done)
+    }
+
+    fn preset_names(&self) -> Vec<String> {
+        easyeffects::preset_names(&easyeffects::data_dir())
+    }
+
+    fn unused_presets(&self) -> Result<PresetCleanup> {
+        Ok(easyeffects::unused_presets(
+            &easyeffects::config_dir(),
+            &easyeffects::data_dir(),
+            &self.presets_to_keep(),
+        ))
+    }
+
+    fn delete_unused_presets(&mut self, agreed: &PresetCleanup) -> Result<PresetCleanup> {
+        easyeffects::delete_unused_presets(
+            &easyeffects::config_dir(),
+            &easyeffects::data_dir(),
+            &self.presets_to_keep(),
+            agreed,
+        )
     }
 }

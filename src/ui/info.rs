@@ -65,7 +65,12 @@ fn simple_lines() -> Vec<Line<'static>> {
            the target (p), tilt (t/T), high limit (h) or filter count (f/F), listen live (l, \
            loudness-matched including Raw), verify one method (v) or all five (b) through the EQ \
            program with the mic, then install your pick(s) (Space + a) or export all five to \
-           disk (e). You can roll the EQ program back to how it was at any time (u).",
+           disk (e). You can roll the EQ program back to how it was at any time (u). Installed \
+           presets are named like CS-07-261202-04-MinPhaseFIR-Natural (install, date, row, \
+           method, target), so the EQ program lists them in this screen's order; the status \
+           line shows the names before you install. Listening, verifying and exporting leave \
+           presets there too; D lists every one of CorrectSound's that nothing uses, and y \
+           deletes them.",
         ),
         gap(),
         h("Placement and room treatment (p on the measure step)"),
@@ -103,25 +108,24 @@ fn simple_lines() -> Vec<Line<'static>> {
         p(
             "Your room seen from above, with the speakers and your seat. In the bass a room is a \
            set of standing waves between its walls, each loud in some places and silent in \
-           others; which ones you hear depends on where the speakers and your seat are. From the \
-           measurement alone CorrectSound guesses the room's size and where things are, and \
-           lists its guesses under your own rooms (g/G go through the list). Measure your room \
-           with a tape measure and change the numbers (↑/↓ choose, type metres and Enter, or \
-           ←/→ for 5 cm steps): the speakers from the wall behind them and from the nearer side \
-           wall, how far apart they are, and your seat from the speakers. Changing one keeps \
-           the rest together, and m mirrors the setup to the other side wall. Changing a guess \
-           makes it your room. Your rooms are saved in config.toml and with the session, so a \
-           review finds them; x x deletes one.",
+           others; which ones you hear depends on where the speakers and your seat are. Measure \
+           your room with a tape measure and enter the numbers (↑/↓ choose, type metres and \
+           Enter, or ←/→ for 5 cm steps): length, width, height, the speakers from the wall \
+           behind them and from the nearer side wall, how far apart they are, and your seat from \
+           the speakers. Changing one keeps the rest together, and m mirrors the setup to the \
+           other side wall. Your rooms are saved in config.toml and with the session, so a \
+           review finds them; n adds another room, g/G switches between them, and x x deletes \
+           one.",
         ),
         p(
             "It then names every resonance (\"33 Hz: side to side, 5.24 m\"), shows where each \
-           standing wave is loud (that is where bass traps work), says how well its model of \
+           standing wave is loud (that is where bass traps work), says how well a box model of \
            the room matches what was measured, and, when it does, whether another seat or \
            moving the whole setup would make the bass more even. v shows where to sit: every \
-           spot coloured by how even the bass below 80 Hz would be if you sat there, with the \
-           speakers where they are (green even, red boomy or thin). Check any suggestion with \
-           live \
-           placement before moving furniture.",
+           spot coloured by how even the bass would be if you sat there, with the speakers where \
+           they are (green even, red boomy or thin). Heavily damped, treated or open-plan rooms \
+           do not behave like rigid boxes — the agreement score tells you when not to trust the \
+           model. Check any suggestion with live placement before moving furniture.",
         ),
         gap(),
         h("What EQ can and cannot do"),
@@ -321,7 +325,8 @@ fn technical_lines() -> Vec<Line<'static>> {
         gap(),
         h("Room model"),
         p(
-            "A rectangular room with reflecting walls: modes up to 200 Hz, each a product of \
+            "A rectangular room with reflecting walls: modes up to at least 200 Hz (rising to \
+           ~260 Hz in small rooms so the chart stays well below the cutoff), each a product of \
            cosines with f = 343/2·√((l/L)²+(m/W)²+(n/H)²); the pressure at the seat is the modal \
            sum Σ εψ(source)ψ(seat)·f/(fₙ²−f²+j·f·fₙ/Q) plus the room's compliance term, for a \
            constant volume-velocity source (Kuttruff, Room Acoustics, ch. 3). Q from each \
@@ -331,23 +336,13 @@ fn technical_lines() -> Vec<Line<'static>> {
         ),
         p(
             "Agreement: model and measurement smoothed to 1/12 octave, each minus its one-octave \
-           trend (which removes the speaker's own roll-off), RMS of the difference from 25 to \
-           60 Hz. On a real living room the true layout gave 2–3 dB, a typical layout 7–8 dB; \
-           above about 70 Hz the box model stops matching (modes crowd, furniture and soft walls \
-           decide). Suggestions are offered only when it is under 5 dB, and only for changes \
-           predicted to make the bass below 80 Hz at least 1 dB more even (seat within 60 cm) \
-           or 1.5 dB (the whole setup moved along or away from the wall).",
-        ),
-        p(
-            "Guess: rooms whose modes explain the resonances heard (weighted by how many \
-           measurements heard each; a penalty for rooms whose modes are so dense that anything \
-           fits), the eight most likely; in each, the layout (speakers side by side, the seat an \
-           equilateral triangle) that best explains both speakers' measured bass (agreement) \
-           and their left/right balance at the modes below 55 Hz (the median over mic \
-           positions of |L/R| at each mode's peak, which does not depend on the mic position and \
-           tells the mirror images apart), ranked by agreement + 0.5 × balance error. On three \
-           real sessions it found the floor plan within 1–2 % and the speakers in the right \
-           corner; the height and the distance from the wall are the least certain.",
+           trend (which removes the speaker's own roll-off), RMS of the difference over a band \
+           scaled to the room's fundamental axial mode f₀ = 343 / (2·max(L,W,H)) (from 0.85·f₀ \
+           up to 2·f₀, clamped to 60–125 Hz; seat map and suggestions up to 2.6·f₀, clamped to \
+           80–150 Hz). On a reflective rectangular room the true layout matches within 2–3 dB; \
+           heavily damped, treated or open rooms diverge more. Suggestions are offered only when \
+           it is under 5 dB, and only for changes predicted to make the bass at least 1 dB more \
+           even (seat within 60 cm) or 1.5 dB (the whole setup moved along or away from the wall).",
         ),
         gap(),
         p("Press m for the plain version, Esc to close."),

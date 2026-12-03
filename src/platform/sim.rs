@@ -6,7 +6,10 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 
-use super::{Applied, Device, Devices, EqHost, GainSetting, InputGain, Routing, System};
+use super::{
+    Applied, Device, Devices, EqHost, GainSetting, InputGain, PresetCleanup, Routing, System,
+    preset_name,
+};
 use crate::audio::sim::{SimBackend, SimConfig, SimState};
 use crate::audio::{AudioBackend, Route};
 use crate::eq::EqSet;
@@ -26,6 +29,9 @@ pub struct SimSystem {
     /// The EQ most recently installed by [`Self::apply_eq`], so [`Self::reload_preset`] can
     /// restore it after a temporary benchmark without creating a new preset.
     installed_eq: Option<(String, EqSet)>,
+    /// The preset the simulated EQ host has loaded now, by name (none once rolled back to an
+    /// EQ from before the app, which has no name here).
+    loaded: Option<String>,
 }
 
 impl SimSystem {
@@ -39,11 +45,20 @@ impl SimSystem {
             original_bypass: None,
             before_apply: None,
             installed_eq: None,
+            loaded: None,
         }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, SimState> {
         self.state.lock().expect("sim state lock poisoned")
+    }
+
+    /// Records that the simulated EQ host has a preset called `name`.
+    fn hold(&mut self, name: &str) {
+        let mut st = self.lock();
+        if !st.presets.iter().any(|n| n == name) {
+            st.presets.push(name.to_owned());
+        }
     }
 }
 
@@ -165,7 +180,7 @@ impl System for SimSystem {
     fn apply_eq(
         &mut self,
         eq: &EqSet,
-        preset_tag: &str,
+        name: &str,
         backup_parent: &Path,
         sink: &Device,
     ) -> Result<Applied> {
@@ -175,12 +190,10 @@ impl System for SimSystem {
         }
         self.lock().eq = Some(eq.clone());
         self.bypass = false;
-        let preset_name = if preset_tag.is_empty() {
-            "CoSo-001-sim".to_owned()
-        } else {
-            format!("CoSo-001-sim-{preset_tag}")
-        };
+        let preset_name = name.to_owned();
         self.installed_eq = Some((preset_name.clone(), eq.clone()));
+        self.loaded = Some(preset_name.clone());
+        self.hold(&preset_name);
         let path = backup_parent.join("CorrectSound.json");
         crate::files::write(
             &path,
@@ -195,6 +208,7 @@ impl System for SimSystem {
     }
 
     fn save_named_preset(&mut self, eq: &EqSet, name: &str) -> Result<std::path::PathBuf> {
+        self.hold(name);
         let mut st = self.lock();
         if let Some(slot) = st.saved_presets.iter_mut().find(|(n, _)| n == name) {
             slot.1 = eq.clone();
@@ -216,6 +230,8 @@ impl System for SimSystem {
         }
         self.lock().eq = Some(eq.clone());
         self.bypass = false;
+        self.loaded = Some(name.to_owned());
+        self.hold(name);
         let path = backup_parent.join(format!("{name}.json"));
         Ok(Applied {
             preset_name: format!("{name} (simulated)"),
@@ -231,6 +247,7 @@ impl System for SimSystem {
         {
             self.lock().eq = Some(eq.clone());
             self.bypass = false;
+            self.loaded = Some(name.clone());
             return Ok(());
         }
         anyhow::bail!(
@@ -244,6 +261,7 @@ impl System for SimSystem {
             anyhow::bail!("nothing has been installed to roll back");
         };
         self.installed_eq = None;
+        self.loaded = None;
         let had_eq = eq.is_some();
         self.lock().eq = eq;
         self.bypass = bypass;
@@ -256,5 +274,43 @@ impl System for SimSystem {
             },
             applied.preset_name
         ))
+    }
+
+    fn preset_names(&self) -> Vec<String> {
+        self.lock().presets.clone()
+    }
+
+    fn unused_presets(&self) -> Result<PresetCleanup> {
+        // In use: the preset loaded now, and the installed one, which the host loads
+        // automatically. The simulated host has no filter files apart from its presets.
+        let in_use = |name: &String| {
+            self.loaded.as_ref() == Some(name)
+                || self.installed_eq.as_ref().is_some_and(|(n, _)| n == name)
+        };
+        let mut own: Vec<String> = self
+            .lock()
+            .presets
+            .iter()
+            .filter(|name| preset_name::is_own(name))
+            .cloned()
+            .collect();
+        // By name, as a real host's folder lists them.
+        own.sort();
+        let (kept, deleted) = own.into_iter().partition(in_use);
+        Ok(PresetCleanup {
+            deleted,
+            filter_files: Vec::new(),
+            kept,
+        })
+    }
+
+    fn delete_unused_presets(&mut self, agreed: &PresetCleanup) -> Result<PresetCleanup> {
+        let mut done = self.unused_presets()?;
+        done.deleted.retain(|name| agreed.deleted.contains(name));
+        let mut st = self.lock();
+        st.presets.retain(|name| !done.deleted.contains(name));
+        st.saved_presets
+            .retain(|(name, _)| !done.deleted.contains(name));
+        Ok(done)
     }
 }

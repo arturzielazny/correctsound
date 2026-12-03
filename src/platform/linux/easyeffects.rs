@@ -9,11 +9,8 @@ use anyhow::{Context, Result, bail};
 
 use crate::eq::EqSet;
 use crate::eq::export::{easyeffects_convolver_preset, easyeffects_preset};
-use crate::platform::Applied;
-
-/// Installed presets are named `CoSo-<sequence>-<DDMMYYYY>-<tag>`, e.g.
-/// `CoSo-007-27112026-MixedPhaseFIR-Natural`.
-pub const PRESET_PREFIX: &str = "CoSo";
+use crate::platform::preset_name;
+use crate::platform::{Applied, PresetCleanup};
 
 /// EasyEffects' configuration directory (`$XDG_CONFIG_HOME/easyeffects`).
 #[must_use]
@@ -83,7 +80,7 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration, label: &str) -> Result<
 }
 
 /// True if an EasyEffects process is running.
-fn running() -> bool {
+pub fn running() -> bool {
     Command::new("pgrep")
         .args(["-x", "easyeffects"])
         .stdout(Stdio::null())
@@ -252,38 +249,6 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The highest sequence number among `CoSo-NNN-…` names.
-fn last_sequence<'a>(names: impl IntoIterator<Item = &'a str>) -> u32 {
-    names
-        .into_iter()
-        .filter_map(|n| {
-            let rest = n.strip_prefix(PRESET_PREFIX)?.strip_prefix('-')?;
-            rest.split('-').next()?.parse::<u32>().ok()
-        })
-        .max()
-        .unwrap_or(0)
-}
-
-/// The next preset name in `dir`: one more than the highest sequence there, today's date,
-/// and an optional descriptive tag (e.g. `MixedPhaseFIR-Natural`).
-fn next_preset_path(dir: &Path, date: chrono::NaiveDate, tag: &str) -> (String, PathBuf) {
-    let names: Vec<String> = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .collect();
-    let seq = last_sequence(names.iter().map(|n| n.trim_end_matches(".json"))) + 1;
-    let base = format!("{PRESET_PREFIX}-{seq:03}-{}", date.format("%d%m%Y"));
-    let name = if tag.is_empty() {
-        base
-    } else {
-        format!("{base}-{tag}")
-    };
-    let path = dir.join(format!("{name}.json"));
-    (name, path)
-}
-
 /// The output EasyEffects should load a preset for automatically: the sink's node name
 /// and description, and the description of its active route (port).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -381,7 +346,7 @@ fn ensure_backup_dir(backup_parent: &Path) -> Result<PathBuf> {
     Ok(backup_dir)
 }
 
-/// Backs up the live settings, writes the preset, loads it and turns bypass off. With an
+/// Backs up the live settings, writes the preset `name`, loads it and turns bypass off. With an
 /// `autoload` target the preset also becomes the one EasyEffects loads for that output, so
 /// it survives EasyEffects restarting without saving its state.
 ///
@@ -392,27 +357,24 @@ fn ensure_backup_dir(backup_parent: &Path) -> Result<PathBuf> {
 /// Fails if the backup or preset cannot be written, or EasyEffects rejects the preset.
 pub fn apply(
     eq: &EqSet,
-    preset_tag: &str,
+    name: &str,
     backup_parent: &Path,
     autoload: Option<&AutoloadTarget>,
     existing_autoload: Option<&AutoloadBackup>,
 ) -> Result<(Applied, Option<AutoloadBackup>)> {
     let backup_dir = ensure_backup_dir(backup_parent)?;
-    let dir = data_dir().join("output");
-    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let (name, _path) = next_preset_path(&dir, chrono::Local::now().date_naive(), preset_tag);
-    let path = write_named_preset(eq, &name)?;
-    reload_preset(&name)?;
+    let path = write_named_preset(eq, name)?;
+    reload_preset(name)?;
     let (autoload, file) = match autoload {
         Some(target) => {
             let dir = data_dir().join("autoload/output");
-            let file = set_autoload(&dir, target, &name, &backup_dir, existing_autoload)?;
+            let file = set_autoload(&dir, target, name, &backup_dir, existing_autoload)?;
             (Some(target.route.clone()), Some(file))
         }
         None => (None, None),
     };
     let applied = Applied {
-        preset_name: name,
+        preset_name: name.to_owned(),
         preset_path: path,
         backup_dir,
         autoload,
@@ -448,36 +410,160 @@ pub fn load_temporary(eq: &EqSet, name: &str, backup_parent: &Path) -> Result<Ap
     })
 }
 
+/// Every `key=value` called `key` in an EasyEffects settings file, in any section.
+fn settings_values(text: &str, key: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix(key)?.strip_prefix('='))
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+/// The files in `dir` ending in `.<ext>`, as `(name without the extension, path)`, sorted.
+fn files_with_extension(dir: &Path, ext: &str) -> Vec<(String, PathBuf)> {
+    let mut found: Vec<(String, PathBuf)> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            if path.extension()? != ext || !path.is_file() {
+                return None;
+            }
+            Some((path.file_stem()?.to_str()?.to_owned(), path))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// The presets EasyEffects relies on, by name, from its files under `config` and `data`:
+/// the output preset it loaded last, its fallback for autoloading, and the presets it loads
+/// automatically for outputs.
+fn presets_in_use(config: &Path, data: &Path) -> Vec<String> {
+    let settings = fs::read_to_string(config.join("db/easyeffectsrc")).unwrap_or_default();
+    let mut names: Vec<String> = ["lastLoadedOutputPreset", "outputAutoloadingFallbackPreset"]
+        .iter()
+        .flat_map(|key| settings_values(&settings, key))
+        .collect();
+    for (_, path) in files_with_extension(&data.join("autoload/output"), "json") {
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+            && let Some(name) = v["preset-name"].as_str()
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names
+}
+
+/// The output presets under `data`, by name.
+#[must_use]
+pub fn preset_names(data: &Path) -> Vec<String> {
+    files_with_extension(&data.join("output"), "json")
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// The convolver kernels EasyEffects relies on, by name: the one its convolver has loaded
+/// now (under `config`), and every one a preset under `data` loads, except the output presets
+/// named in `gone` (CorrectSound names a FIR preset's kernel after the preset; a preset of
+/// the user's may load one of them too).
+fn kernels_in_use(config: &Path, data: &Path, gone: &[String]) -> Vec<String> {
+    let live = fs::read_to_string(config.join("db/convolverrc")).unwrap_or_default();
+    let mut names = settings_values(&live, "kernelName");
+    for kind in ["output", "input"] {
+        for (preset, path) in files_with_extension(&data.join(kind), "json") {
+            if kind == "output" && gone.contains(&preset) {
+                continue;
+            }
+            let text = fs::read_to_string(&path).unwrap_or_default();
+            let Ok(preset) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let plugins = preset[kind].as_object().into_iter().flatten();
+            names.extend(plugins.filter_map(|(_, plugin)| {
+                if let Some(name) = plugin["kernel-name"].as_str() {
+                    return Some(name.to_owned());
+                }
+                // Older EasyEffects named the kernel by its path.
+                let path = Path::new(plugin["kernel-path"].as_str()?);
+                Some(path.file_stem()?.to_str()?.to_owned())
+            }));
+        }
+    }
+    names
+}
+
+/// CorrectSound's convolver kernels under `data` that nothing would load once the output
+/// presets in `gone` are deleted, by name.
+fn unused_kernels(config: &Path, data: &Path, gone: &[String]) -> Vec<String> {
+    let in_use = kernels_in_use(config, data, gone);
+    files_with_extension(&data.join("irs"), "irs")
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| preset_name::is_own(name) && !in_use.contains(name))
+        .collect()
+}
+
+/// Sorts CorrectSound's output presets ([`preset_name::is_own`]) under `data`, deleting
+/// nothing: those that EasyEffects relies on ([`presets_in_use`]) or that `keep` names (ones
+/// in use that only the caller knows of) are kept, the rest are listed to be deleted, with
+/// CorrectSound's kernels that no other preset loads. The user's own presets and kernels are
+/// never listed.
+pub fn unused_presets(config: &Path, data: &Path, keep: &[String]) -> PresetCleanup {
+    let mut in_use = presets_in_use(config, data);
+    in_use.extend(keep.iter().cloned());
+    let mut found = PresetCleanup::default();
+    for name in preset_names(data) {
+        if !preset_name::is_own(&name) {
+            continue;
+        }
+        if in_use.contains(&name) {
+            found.kept.push(name);
+        } else {
+            found.deleted.push(name);
+        }
+    }
+    found.filter_files = unused_kernels(config, data, &found.deleted);
+    found
+}
+
+/// Deletes the presets and kernels `agreed` lists (from [`unused_presets`]) that
+/// [`unused_presets`] still lists now: one that has come into use since stays. Nothing else
+/// is deleted.
+///
+/// # Errors
+///
+/// Fails if a preset or kernel cannot be removed.
+pub fn delete_unused_presets(
+    config: &Path,
+    data: &Path,
+    keep: &[String],
+    agreed: &PresetCleanup,
+) -> Result<PresetCleanup> {
+    let mut done = unused_presets(config, data, keep);
+    done.deleted.retain(|name| agreed.deleted.contains(name));
+    // Again for the presets actually going: a kernel one that stays loads stays too.
+    done.filter_files = unused_kernels(config, data, &done.deleted);
+    done.filter_files
+        .retain(|name| agreed.filter_files.contains(name));
+    let remove = |path: PathBuf| {
+        fs::remove_file(&path).with_context(|| format!("deleting {}", path.display()))
+    };
+    for name in &done.deleted {
+        remove(data.join("output").join(format!("{name}.json")))?;
+    }
+    for name in &done.filter_files {
+        remove(data.join("irs").join(format!("{name}.irs")))?;
+    }
+    Ok(done)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn preset_names_continue_the_sequence() {
-        assert_eq!(last_sequence(["CorrectSound", "Music"]), 0);
-        assert_eq!(
-            last_sequence([
-                "CoSo-001-12112026",
-                "CoSo-012-13112026",
-                "CoSo-x",
-                "CoSoX-099-1"
-            ]),
-            12
-        );
-
-        let dir = std::env::temp_dir().join(format!("correctsound-presets-{}", std::process::id()));
-        fs::create_dir_all(&dir).expect("temp dir");
-        let date = chrono::NaiveDate::from_ymd_opt(2026, 11, 3).expect("valid date");
-        let (name, path) = next_preset_path(&dir, date, "MixedPhaseFIR-Natural");
-        assert_eq!(name, "CoSo-001-03112026-MixedPhaseFIR-Natural");
-        fs::write(&path, "{}").expect("write preset");
-        fs::write(dir.join("CoSo-041-01012026.json"), "{}").expect("write preset");
-        assert_eq!(
-            next_preset_path(&dir, date, "TightPEQ-Natural").0,
-            "CoSo-042-03112026-TightPEQ-Natural"
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
 
     #[test]
     fn autoload_file_matches_easyeffects_naming_and_keeps_a_backup() {
@@ -542,6 +628,161 @@ mod tests {
         );
         restore_autoload(&second, &fresh).expect("restored");
         assert!(!second.path.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unused_presets_are_listed_first_and_only_the_agreed_ones_are_deleted() {
+        let root =
+            std::env::temp_dir().join(format!("correctsound-cleanup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (config, data) = (root.join("config"), root.join("data"));
+        let write = |path: PathBuf, text: &str| {
+            fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            fs::write(path, text).expect("write");
+        };
+        let fir = |kernel: &str| easyeffects_convolver_preset(kernel).to_string();
+        // Installed now: loaded, its kernel in the convolver, loaded automatically for one
+        // output (an older preset is for another).
+        let installed = "CS-02-261202-04-MinPhaseFIR-Natural";
+        write(
+            config.join("db/easyeffectsrc"),
+            &format!(
+                "[Presets]\nlastLoadedOutputPreset={installed}\n\n\
+                 [Window]\noutputAutoloadingFallbackPreset=CoSo-001-13112026\n"
+            ),
+        );
+        write(
+            config.join("db/convolverrc"),
+            &format!("[convolver#0]\nkernelName={installed}\n"),
+        );
+        write(
+            data.join("autoload/output/sim_output:Analog Output.json"),
+            &format!(r#"{{"preset-name": "{installed}"}}"#),
+        );
+        write(
+            data.join("autoload/output/sim_output:HDMI.json"),
+            r#"{"preset-name": "CoSo-005-23112026"}"#,
+        );
+        let output = data.join("output");
+        write(output.join(format!("{installed}.json")), &fir(installed));
+        // Installed with it, an earlier install, and what listening and verifying left.
+        write(output.join("CS-02-261202-01-GentlePEQ-Natural.json"), "{}");
+        write(output.join("CS-01-261201-02-TightPEQ-Natural.json"), "{}");
+        write(output.join("CS-Listen-00-Raw.json"), "{}");
+        write(
+            output.join("CS-Verify-04-MinPhaseFIR.json"),
+            &fir("CS-Verify-04-MinPhaseFIR"),
+        );
+        // Earlier versions' names; the second is what a roll-back loads again.
+        write(output.join("CoSo-004-20112026.json"), "{}");
+        write(output.join("CoSo-005-23112026.json"), "{}");
+        write(
+            output.join("CoSo-007-27112026.json"),
+            &fir("CoSo-007-27112026"),
+        );
+        // The user's own: one loads a kernel CorrectSound made, two only look like ours.
+        write(output.join("Music.json"), &fir("CoSo-003-01112026"));
+        write(output.join("CoSoMine.json"), "{}");
+        write(output.join("CS-Rock.json"), "{}");
+        let irs = data.join("irs");
+        for kernel in [
+            installed,
+            "CS-Verify-04-MinPhaseFIR",
+            "CoSo-003-01112026",
+            "CoSo-007-27112026",
+            "CoSo-Try-mixed-fir",
+            "Room",
+        ] {
+            write(irs.join(format!("{kernel}.irs")), "RIFF");
+        }
+
+        let left = |dir: &Path, ext: &str| -> Vec<String> {
+            files_with_extension(dir, ext)
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect()
+        };
+        let (presets_before, kernels_before) = (left(&output, "json"), left(&irs, "irs"));
+
+        let keep = ["CoSo-007-27112026".to_owned()];
+        let found = unused_presets(&config, &data, &keep);
+        assert_eq!(
+            found.deleted,
+            [
+                "CS-01-261201-02-TightPEQ-Natural",
+                "CS-02-261202-01-GentlePEQ-Natural",
+                "CS-Listen-00-Raw",
+                "CS-Verify-04-MinPhaseFIR",
+                "CoSo-004-20112026"
+            ]
+        );
+        // One a preset to delete loads, and one nothing loads.
+        assert_eq!(
+            found.filter_files,
+            ["CS-Verify-04-MinPhaseFIR", "CoSo-Try-mixed-fir"]
+        );
+        // Loaded and loaded automatically, loaded automatically, and the caller's.
+        assert_eq!(
+            found.kept,
+            [installed, "CoSo-005-23112026", "CoSo-007-27112026"]
+        );
+        assert_eq!(
+            left(&output, "json"),
+            presets_before,
+            "listing deletes nothing"
+        );
+        assert_eq!(left(&irs, "irs"), kernels_before);
+
+        // While the user reads the list, one preset comes into use and another run of the app
+        // installs a preset: neither is deleted.
+        write(
+            data.join("autoload/output/sim_output:Headphones.json"),
+            r#"{"preset-name": "CS-Verify-04-MinPhaseFIR"}"#,
+        );
+        write(output.join("CS-03-261202-01-GentlePEQ-Natural.json"), "{}");
+        let done = delete_unused_presets(&config, &data, &keep, &found).expect("deleted");
+        assert_eq!(
+            done.deleted,
+            [
+                "CS-01-261201-02-TightPEQ-Natural",
+                "CS-02-261202-01-GentlePEQ-Natural",
+                "CS-Listen-00-Raw",
+                "CoSo-004-20112026"
+            ]
+        );
+        assert_eq!(done.filter_files, ["CoSo-Try-mixed-fir"]);
+        assert_eq!(
+            left(&output, "json"),
+            [
+                installed,
+                "CS-03-261202-01-GentlePEQ-Natural",
+                "CS-Rock",
+                "CS-Verify-04-MinPhaseFIR",
+                "CoSo-005-23112026",
+                "CoSo-007-27112026",
+                "CoSoMine",
+                "Music"
+            ]
+        );
+        // The kernels the remaining presets and the live convolver load stay.
+        assert_eq!(
+            left(&irs, "irs"),
+            [
+                installed,
+                "CS-Verify-04-MinPhaseFIR",
+                "CoSo-003-01112026",
+                "CoSo-007-27112026",
+                "Room"
+            ]
+        );
+        // Once the caller stops keeping it, the next listing offers it too, with its kernel.
+        let again = unused_presets(&config, &data, &[]);
+        assert_eq!(
+            again.deleted,
+            ["CS-03-261202-01-GentlePEQ-Natural", "CoSo-007-27112026"]
+        );
+        assert_eq!(again.filter_files, ["CoSo-007-27112026"]);
         let _ = fs::remove_dir_all(&root);
     }
 

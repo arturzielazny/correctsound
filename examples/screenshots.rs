@@ -144,7 +144,16 @@ fn main() {
     press(&mut app, KeyCode::Char('w'));
     shots.take(&app, "6c-decay");
     press(&mut app, KeyCode::Esc);
-    // The room from above: guessed from the measurement, then the seat map.
+    // The room from above: enter the simulated living room's dimensions, then show the seat map.
+    let mut truth = correctsound::audio::scene::Scene::living_room().setup;
+    if let Some(wall) = app.sim_wall_m() {
+        let shift = wall - truth.speakers[0].x;
+        for s in &mut truth.speakers {
+            s.x = wall;
+        }
+        truth.seat.x += shift;
+    }
+    app.room.load(vec![truth], None);
     press(&mut app, KeyCode::Char('r'));
     app.message = None;
     shots.take(&app, "6f-room");

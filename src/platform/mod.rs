@@ -12,6 +12,7 @@
 
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub mod preset_name;
 pub mod sim;
 
 use std::path::{Path, PathBuf};
@@ -119,6 +120,26 @@ pub struct Applied {
     pub autoload: Option<String>,
 }
 
+/// What [`System::unused_presets`] found, or what [`System::delete_unused_presets`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PresetCleanup {
+    /// CorrectSound's presets that nothing uses, by name: to be deleted, or deleted.
+    pub deleted: Vec<String>,
+    /// CorrectSound's FIR filter files that no other preset loads, by name: to be deleted, or
+    /// deleted, with the presets.
+    pub filter_files: Vec<String>,
+    /// CorrectSound's presets that stay because they are still in use, by name.
+    pub kept: Vec<String>,
+}
+
+impl PresetCleanup {
+    /// Whether there is nothing to delete, or nothing was deleted.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.deleted.is_empty() && self.filter_files.is_empty()
+    }
+}
+
 /// Everything the wizard needs from the operating system, real or simulated.
 ///
 /// Implementations register an undo step with [`crate::restore`] before every change they
@@ -198,9 +219,9 @@ pub trait System: Send {
     /// Fails if the audio system cannot be queried.
     fn check_routing(&mut self, route: Route, sink: &Device) -> Result<Routing>;
 
-    /// Backs up the EQ host's settings into `backup_parent`, installs the EQ (using the
-    /// descriptive `preset_tag`, e.g. `"MixedPhaseFIR-Natural"`, in the preset name when
-    /// non-empty), loads it, and makes the host load it automatically for `sink` where it can.
+    /// Backs up the EQ host's settings into `backup_parent`, installs the EQ as the preset
+    /// `name` ([`preset_name::installed`]), loads it, and makes the host load it
+    /// automatically for `sink` where it can.
     ///
     /// # Errors
     ///
@@ -208,7 +229,7 @@ pub trait System: Send {
     fn apply_eq(
         &mut self,
         eq: &EqSet,
-        preset_tag: &str,
+        name: &str,
         backup_parent: &Path,
         sink: &Device,
     ) -> Result<Applied>;
@@ -251,6 +272,29 @@ pub trait System: Send {
     ///
     /// Fails if nothing was applied, or the host cannot be put back.
     fn undo_eq(&mut self, applied: &Applied) -> Result<String>;
+
+    /// The EQ host's output presets, by name; none when there is no EQ host.
+    fn preset_names(&self) -> Vec<String>;
+
+    /// The presets CorrectSound added to the EQ host ([`preset_name::is_own`]: installed,
+    /// listened to, verified or exported, in this session or an earlier one) that nothing uses
+    /// now, and the filter files only they load. Those the host still uses are listed as
+    /// kept: loaded now, loaded automatically for an output, or needed by [`Self::undo_eq`].
+    /// The user's own presets are not listed. Deletes nothing: show the list to the user, and
+    /// pass it to [`Self::delete_unused_presets`] if they agree.
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is no EQ host.
+    fn unused_presets(&self) -> Result<PresetCleanup>;
+
+    /// Deletes what `agreed` (from [`Self::unused_presets`]) lists, except anything that has
+    /// come into use since. Nothing it does not list is deleted.
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is no EQ host, or a preset or filter file cannot be removed.
+    fn delete_unused_presets(&mut self, agreed: &PresetCleanup) -> Result<PresetCleanup>;
 }
 
 /// The real system on the platform the app was built for.
@@ -338,7 +382,7 @@ impl System for Unsupported {
     fn apply_eq(
         &mut self,
         _eq: &EqSet,
-        _preset_tag: &str,
+        _name: &str,
         _backup_parent: &Path,
         _sink: &Device,
     ) -> Result<Applied> {
@@ -363,6 +407,18 @@ impl System for Unsupported {
     }
 
     fn undo_eq(&mut self, _applied: &Applied) -> Result<String> {
+        unsupported()
+    }
+
+    fn preset_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn unused_presets(&self) -> Result<PresetCleanup> {
+        unsupported()
+    }
+
+    fn delete_unused_presets(&mut self, _agreed: &PresetCleanup) -> Result<PresetCleanup> {
         unsupported()
     }
 }

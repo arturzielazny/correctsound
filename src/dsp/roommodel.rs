@@ -22,16 +22,18 @@ use super::modes::{BassSpectrum, Mode};
 use super::room::SPEED_OF_SOUND;
 use super::spectrum::Response;
 
-/// Modes up to this frequency are summed, Hz: more than twice the highest frequency
-/// evaluated, so the response there is not cut short.
-const MODEL_TOP_HZ: f64 = 200.0;
-/// The model is compared with the measurement up to this frequency, Hz.
-pub const TRUSTED_TO_HZ: f64 = 60.0;
-/// The lowest frequency evaluated, Hz.
+/// Floor for the highest mode summed by the model, Hz. Small rooms raise this with their
+/// judged band (up to 150 Hz, chart grid to ~188 Hz) so the response there is not cut short,
+/// while larger rooms stay at 200 Hz instead of summing unnecessary oblique modes.
+const MODEL_TOP_MIN_HZ: f64 = 200.0;
+/// Default lower bound of the room model's comparison band, Hz.
 pub const FROM_HZ: f64 = 25.0;
-/// The seat map and the suggestions judge the bass up to this frequency, Hz: the band the
-/// lowest modes rule, a little above what the comparison checks.
+/// Floor for the upper bound of the comparison band (large rooms), Hz.
+pub const TRUSTED_TO_HZ: f64 = 60.0;
+/// Floor for the upper bound of the seat map and suggestions (large rooms), Hz.
 pub const JUDGED_TO_HZ: f64 = 80.0;
+/// Floor for the upper bound of L/R modal balance comparisons, Hz.
+pub const BALANCE_TO_HZ: f64 = 55.0;
 /// Points per octave of the model's frequency grid.
 const POINTS_PER_OCTAVE: f64 = 48.0;
 /// A measured mode is matched to a model mode this close in frequency, as a ratio.
@@ -39,6 +41,17 @@ const MATCH_TOLERANCE: f64 = 0.04;
 /// The receiver is averaged over a square this far to each side, m: the measurement
 /// averages several mic positions, which fills the deepest single-point dips.
 pub const SEAT_SPREAD_M: f64 = 0.2;
+
+/// Frequency bands scaled to a room's lowest standing wave, so small rooms (~3 m,
+/// fundamental ~57 Hz) are judged on their own modes rather than a large-room 25–60 Hz
+/// window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BassBand {
+    pub from_hz: f64,
+    pub trusted_to_hz: f64,
+    pub judged_to_hz: f64,
+    pub balance_to_hz: f64,
+}
 
 /// The room's inside dimensions, m: `length` front to back (from the wall behind the
 /// speakers), `width` side to side, `height` floor to ceiling.
@@ -150,6 +163,38 @@ impl Room {
             && (1.8..=10.0).contains(&self.height)
     }
 
+    /// The lowest axial standing wave of the room, Hz.
+    #[must_use]
+    pub fn fundamental_hz(&self) -> f64 {
+        let longest = self.length.max(self.width).max(self.height).max(0.5);
+        SPEED_OF_SOUND / (2.0 * longest)
+    }
+
+    /// Frequency bands scaled to this room's fundamental mode.
+    #[must_use]
+    pub fn bass_band(&self) -> BassBand {
+        let f0 = self.fundamental_hz();
+        let trusted_to_hz = (2.0 * f0).clamp(TRUSTED_TO_HZ, 125.0);
+        let judged_to_hz = (2.6 * f0).clamp(JUDGED_TO_HZ, 150.0);
+        let balance_to_hz = (1.9 * f0).clamp(BALANCE_TO_HZ, 115.0);
+        let max_from = (trusted_to_hz / 1.5).max(FROM_HZ);
+        let from_hz = (f0 * 0.85).clamp(FROM_HZ, max_from);
+        BassBand {
+            from_hz,
+            trusted_to_hz,
+            judged_to_hz,
+            balance_to_hz,
+        }
+    }
+
+    /// Upper frequency of modes summed by the room model, Hz: at least 200 Hz, rising with
+    /// the room's judged band in small rooms so the chart grid (up to `1.25 × judged_to_hz`)
+    /// stays well below the cutoff.
+    #[must_use]
+    pub fn model_top_hz(&self) -> f64 {
+        MODEL_TOP_MIN_HZ.max(self.bass_band().judged_to_hz * 1.75)
+    }
+
     /// The frequency of the mode `order`, Hz.
     #[must_use]
     pub fn mode_hz(&self, order: [u8; 3]) -> f64 {
@@ -252,7 +297,7 @@ impl Model {
     /// 4 %.
     #[must_use]
     pub fn new(room: Room, measured_modes: &[Mode], typical_t60_s: f64) -> Self {
-        let modes = room.modes(MODEL_TOP_HZ);
+        let modes = room.modes(room.model_top_hz());
         let mut t60_s = vec![typical_t60_s; modes.len()];
         let mut measured = vec![false; modes.len()];
         for m in measured_modes {
@@ -307,16 +352,17 @@ impl Model {
         Evaluator::new(self, freqs).level_db(sources, receiver, spread)
     }
 
-    /// How uneven the bass below [`JUDGED_TO_HZ`] would be everywhere at ear height `z`
+    /// How uneven the bass across this room's modal band would be everywhere at ear height `z`
     /// with the speakers where they are: a grid of `step` m.
     #[must_use]
     pub fn seat_map(&self, setup: &Setup, step: f64) -> SeatMap {
+        let band = self.room.bass_band();
         let r = self.room;
         // Keep huge rooms responsive without altering resolution for typical rooms (<= 6 m).
         let step = step.max(r.length.max(r.width) / 60.0);
         let nx = ((r.length / step).floor() as usize).max(1);
         let ny = ((r.width / step).floor() as usize).max(1);
-        let freqs = grid(FROM_HZ, JUDGED_TO_HZ);
+        let freqs = grid(band.from_hz, band.judged_to_hz);
         // Everything that does not depend on the seat, once.
         let drive: Vec<f64> = self
             .modes
@@ -590,241 +636,47 @@ pub fn unevenness_db(freqs: &[f64], db: &[f64]) -> f64 {
     (d.iter().map(|v| v * v).sum::<f64>() / d.len().max(1) as f64).sqrt()
 }
 
-/// How far the model's peaks and dips at the seat are from the measurement's, from
-/// [`FROM_HZ`] to [`TRUSTED_TO_HZ`], dB RMS: about 3 in a room it describes well, 6–8 when
-/// the room or the positions are wrong.
+/// How far the model's peaks and dips at the seat are from the measurement's across this
+/// room's comparison band, dB RMS: about 3 in a room it describes well, 6–8 when the room or
+/// the positions are wrong.
 #[must_use]
 pub fn agreement_db(measured: &Response, model: &Model, source: Point, seat: Point) -> f64 {
-    let eval = Evaluator::new(model, &agreement_grid());
+    let band = model.room.bass_band();
+    let eval = Evaluator::new(model, &grid(band.from_hz / 1.5, band.trusted_to_hz * 1.5));
     let target = ups_and_downs(&measured_on_grid(measured, &eval.freqs));
-    agreement_with(&eval, &target, source, seat)
-}
-
-/// The frequencies [`agreement_db`] evaluates: half an octave wider than it compares, so
-/// the trend is not cut short at the ends.
-fn agreement_grid() -> Vec<f64> {
-    grid(FROM_HZ / 1.5, TRUSTED_TO_HZ * 1.5)
+    let pred = ups_and_downs(&eval.level_db(&[source], seat, SEAT_SPREAD_M));
+    let inside: Vec<f64> = eval
+        .freqs
+        .iter()
+        .zip(target.iter().zip(&pred))
+        .filter(|(f, _)| (band.from_hz..=band.trusted_to_hz).contains(*f))
+        .map(|(_, (a, b))| (a - b).powi(2))
+        .collect();
+    (inside.iter().sum::<f64>() / inside.len().max(1) as f64).sqrt()
 }
 
 fn measured_on_grid(measured: &Response, freqs: &[f64]) -> Vec<f64> {
     freqs.iter().map(|&f| measured.at(f)).collect()
 }
 
-/// [`agreement_db`] against the measurement's peaks and dips already worked out.
-fn agreement_with(eval: &Evaluator<'_>, target: &[f64], source: Point, seat: Point) -> f64 {
-    let model = ups_and_downs(&eval.level_db(&[source], seat, SEAT_SPREAD_M));
-    let inside: Vec<f64> = eval
-        .freqs
-        .iter()
-        .zip(target.iter().zip(&model))
-        .filter(|(f, _)| (FROM_HZ..=TRUSTED_TO_HZ).contains(*f))
-        .map(|(_, (a, b))| (a - b).powi(2))
-        .collect();
-    (inside.iter().sum::<f64>() / inside.len().max(1) as f64).sqrt()
-}
-
-/// The resonances heard over several measurements (mic positions, both speakers), as
-/// `(Hz, weight)` for [`guess_rooms`]: modes within a fortieth of an octave are one, and
-/// its weight is the share of the measurements that heard it.
-#[must_use]
-pub fn heard_resonances(measurements: &[&[Mode]]) -> Vec<(f64, f64)> {
-    let mut groups: Vec<(f64, usize)> = Vec::new();
-    for m in measurements.iter().flat_map(|ms| ms.iter()) {
-        match groups
-            .iter_mut()
-            .find(|g| (g.0 / m.hz).log2().abs() < 1.0 / 40.0)
-        {
-            Some(g) => {
-                g.0 = (g.0 * g.1 as f64 + m.hz) / (g.1 + 1) as f64;
-                g.1 += 1;
-            }
-            None => groups.push((m.hz, 1)),
-        }
-    }
-    let n = measurements.len().max(1) as f64;
-    let mut out: Vec<(f64, f64)> = groups
-        .into_iter()
-        .map(|(hz, count)| (hz, (count as f64 / n).min(1.0)))
-        .collect();
-    out.sort_by(|a, b| a.0.total_cmp(&b.0));
-    out
-}
-
-/// Up to `most` different rooms whose modes explain the measured resonances (`(Hz,
-/// weight)`), most likely first. Only a short list of candidates: the same few resonances
-/// fit several boxes (a room's combined front-to-back-and-side-to-side mode looks like a
-/// third pair of walls), so [`guess`] decides between them by the shape of the bass.
-#[must_use]
-pub fn guess_rooms(resonances: &[(f64, f64)], most: usize) -> Vec<Room> {
-    if resonances.len() < 2 {
-        return Vec::new();
-    }
-    let top = resonances.iter().map(|r| r.0).fold(0.0, f64::max) * 1.05;
-    let total: f64 = resonances.iter().map(|r| r.1).sum();
-    let score = |room: &Room| {
-        let modes = room.modes(top);
-        let explained: f64 = resonances
-            .iter()
-            .map(|&(hz, w)| {
-                let err = modes
-                    .iter()
-                    .map(|m| (m.hz / hz).ln().abs())
-                    .fold(f64::INFINITY, f64::min);
-                w * (1.0 - err / 0.015).max(0.0)
-            })
-            .sum();
-        // A room with modes so dense that anything matches explains nothing.
-        explained - 0.08 * modes.len() as f64 * total / resonances.len() as f64
-    };
-    let mut lengths: Vec<f64> = resonances
-        .iter()
-        .flat_map(|&(hz, _)| (1..=3).map(move |n| f64::from(n) * SPEED_OF_SOUND / (2.0 * hz)))
-        .filter(|l| (2.0..=9.0).contains(l))
-        .map(|l| (l * 100.0).round() / 100.0)
-        .collect();
-    // A dimension heard only through a wave around four walls: when `f₂` is the wave
-    // around the walls `f₁` runs between and another pair, `√(f₂² − f₁²)` is that other
-    // pair's own wave. It is easily missed on its own when it sits next to a stronger one
-    // (30.4 Hz beside 33 Hz in a 5.64 × 5.24 m room), but the wave around all four walls
-    // gives it away.
-    for (i, &(f1, _)) in resonances.iter().enumerate() {
-        for &(f2, _) in &resonances[i + 1..] {
-            let (lo, hi) = if f1 < f2 { (f1, f2) } else { (f2, f1) };
-            let hidden = (hi * hi - lo * lo).sqrt();
-            let l = SPEED_OF_SOUND / (2.0 * hidden);
-            if hi < 2.0 * lo && (2.0..=9.0).contains(&l) {
-                lengths.push((l * 100.0).round() / 100.0);
-            }
-        }
-    }
-    lengths.sort_by(f64::total_cmp);
-    lengths.dedup();
-    let mut heights: Vec<f64> = vec![2.4, 2.5, 2.6, 2.7, 2.8, 3.0];
-    heights.extend(lengths.iter().filter(|h| (2.2..=3.5).contains(*h)));
-    let mut scored: Vec<(f64, Room)> = Vec::new();
-    for (i, &a) in lengths.iter().enumerate() {
-        for &b in &lengths[..=i] {
-            for &h in &heights {
-                if h > b {
-                    continue;
-                }
-                let room = Room {
-                    length: a,
-                    width: b,
-                    height: h,
-                };
-                scored.push((score(&room), room));
-            }
-        }
-    }
-    scored.sort_by(|x, y| y.0.total_cmp(&x.0));
-    // The best few different rooms, each refined by up to 3 % on the two floor dimensions.
-    let similar = |a: &Room, b: &Room| {
-        (a.length / b.length - 1.0).abs() < 0.05 && (a.width / b.width - 1.0).abs() < 0.05
-    };
-    let mut distinct: Vec<(f64, Room)> = Vec::new();
-    for &(s, room) in &scored {
-        if !distinct.iter().any(|(_, r)| similar(r, &room)) {
-            distinct.push((s, room));
-        }
-        if distinct.len() == most {
-            break;
-        }
-    }
-    let mut refined: Vec<(f64, Room)> = distinct
-        .iter()
-        .map(|&(s, room)| {
-            let mut best = (s, room);
-            for dl in -3..=3 {
-                for dw in -3..=3 {
-                    let r = Room {
-                        length: room.length * (1.0 + f64::from(dl) * 0.01),
-                        width: room.width * (1.0 + f64::from(dw) * 0.01),
-                        height: room.height,
-                    };
-                    let v = score(&r);
-                    if v > best.0 {
-                        best = (v, r);
-                    }
-                }
-            }
-            best
-        })
-        .collect();
-    refined.sort_by(|x, y| y.0.total_cmp(&x.0));
-    refined
-        .into_iter()
-        .map(|(_, r)| Room {
-            length: (r.length * 100.0).round() / 100.0,
-            width: (r.width * 100.0).round() / 100.0,
-            height: r.height,
-        })
-        .collect()
-}
-
-/// What a measurement says about where things are.
-#[derive(Debug, Clone, Copy)]
-pub struct Evidence<'a> {
-    /// Each speaker's measured response at the seat (`[left, right]`).
-    pub responses: [&'a Response; 2],
-    /// The left speaker's level against the right one's at the room's lowest modes,
-    /// `(Hz, dB)`, from [`left_right_balance`]: it does not depend on where the mic was, and
-    /// it tells which side of the room the speakers are on, which the bass shape alone
-    /// hardly can.
-    pub balance: &'a [(f64, f64)],
-    /// Measured simultaneous `L+R` summation gain `(Hz, dB)` at the room's lowest modes
-    /// (relative to incoherent power sum `0.5·(|H_L|² + |H_R|²)`), from [`mono_sum_at_modes`]:
-    /// distinguishes speakers straddling a mode's nodal line (cancellation) from speakers on
-    /// the same side of it (`+3 dB` constructive sum).
-    pub mono_sum: &'a [(f64, f64)],
-    /// Direct-path distance difference `d_right − d_left` in metres at Position 1 from the
-    /// acoustic timing chirp (positive = Right farther = seat left of centre).
-    pub lr_distance_diff_m: Option<f64>,
-}
-
-/// How much a dB of balance error counts against a dB of [`agreement_db`] in a guess.
-const BALANCE_WEIGHT: f64 = 0.5;
-/// How much a dB of `L+R` mono summation error counts against a dB of [`agreement_db`].
-const MONO_SUM_WEIGHT: f64 = 0.4;
 /// Minimum clamped `L+R` summation gain (dB) so a deep nodal cancellation stays bounded.
 const MONO_SUM_MIN_DB: f64 = -15.0;
 /// Maximum clamped `L+R` summation gain (dB; theoretical coherent max is +3.01 dB).
 const MONO_SUM_MAX_DB: f64 = 3.5;
 
-/// A room and layout that explain the measurement.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Guess {
-    pub setup: Setup,
-    /// [`agreement_db`], the mean of both speakers.
-    pub agreement_db: f64,
-    /// [`balance_error_db`], when there was a balance to compare.
-    pub balance_error_db: Option<f64>,
-    /// [`mono_sum_error_db`], when a simultaneous `L+R` sweep was captured.
-    pub mono_sum_error_db: Option<f64>,
-}
-
-impl Guess {
-    /// What the guesses are ranked by: lower is better.
-    #[must_use]
-    pub fn score(&self) -> f64 {
-        self.agreement_db
-            + BALANCE_WEIGHT * self.balance_error_db.unwrap_or(0.0)
-            + MONO_SUM_WEIGHT * self.mono_sum_error_db.unwrap_or(0.0)
-    }
-}
-
-/// The left speaker's level against the right one's at each of `modes_hz` (below
-/// [`BALANCE_TO_HZ`]), `(Hz, dB)`, from measurements made from the same mic positions
-/// (`(left, right)` pairs). At a frequency where one standing wave dominates, the ratio is
-/// where the two speakers stand in that wave, whatever the mic position: so it is the median
-/// over the positions, kept only where they agree (within ±3 dB).
+/// The left speaker's level against the right one's at each of `modes_hz` (up to `to_hz`),
+/// `(Hz, dB)`, from measurements made from the same mic positions (`(left, right)` pairs). At
+/// a frequency where one standing wave dominates, the ratio is where the two speakers stand in
+/// that wave, whatever the mic position: so it is the median over the positions, kept only
+/// where they agree (within ±3 dB).
 #[must_use]
 pub fn left_right_balance(
     pairs: &[(&BassSpectrum, &BassSpectrum)],
     modes_hz: &[f64],
+    to_hz: f64,
 ) -> Vec<(f64, f64)> {
     let mut out = Vec::new();
-    for &hz in modes_hz.iter().filter(|&&f| f <= BALANCE_TO_HZ) {
+    for &hz in modes_hz.iter().filter(|&&f| f <= to_hz) {
         let mut ratios: Vec<f64> = pairs
             .iter()
             .filter_map(|(l, r)| {
@@ -853,12 +705,9 @@ pub fn left_right_balance(
     out
 }
 
-/// Modes above this are left out of the balance: they crowd too much for one to dominate.
-pub const BALANCE_TO_HZ: f64 = 55.0;
-
-/// Measured simultaneous `L+R` summation gain `(Hz, dB)` at each mode up to [`TRUSTED_TO_HZ`]
-/// from Position 1's `[left, right, both]` [`BassSpectrum`] captures, relative to the
-/// incoherent sum `0.5·(|H_L|² + |H_R|²)` (since `both` plays each channel at `−3 dB`).
+/// Measured simultaneous `L+R` summation gain `(Hz, dB)` at each mode up to `to_hz` from
+/// Position 1's `[left, right, both]` [`BassSpectrum`] captures, relative to the incoherent
+/// sum `0.5·(|H_L|² + |H_R|²)` (since `both` plays each channel at `−3 dB`).
 ///
 /// Speaker roll-off and calibration cancel out identically between numerator and denominator;
 /// values near `+3 dB` mean both speakers drive the mode in phase (same side of its nodal
@@ -869,9 +718,10 @@ pub fn mono_sum_at_modes(
     right: &BassSpectrum,
     both: &BassSpectrum,
     modes_hz: &[f64],
+    to_hz: f64,
 ) -> Vec<(f64, f64)> {
     let mut out = Vec::new();
-    for &hz in modes_hz.iter().filter(|&&f| f <= TRUSTED_TO_HZ) {
+    for &hz in modes_hz.iter().filter(|&&f| f <= to_hz) {
         let Some((_, l, r, b)) = (-12..=12)
             .map(|k| hz + f64::from(k) * 0.05)
             .filter_map(|f| Some((f, left.at(f)?, right.at(f)?, both.at(f)?)))
@@ -941,20 +791,6 @@ fn mono_sum_error_with(eval: &Evaluator<'_>, setup: &Setup, mono_sum: &[(f64, f6
     (sum / n.max(1) as f64).sqrt()
 }
 
-/// Lateral seat offset from the speakers' midline (m, positive = right of centre) that
-/// produces direct-path distance difference `delta_m = d_right − d_left` at distance
-/// `seat_dist` in front of speakers `spacing` m apart (exact hyperbola branch).
-fn seat_offset_m(spacing: f64, seat_dist: f64, delta_m: f64) -> f64 {
-    if !delta_m.is_finite() || delta_m.abs() < 0.04 || spacing <= 0.1 {
-        return 0.0;
-    }
-    let half = 0.5 * spacing;
-    let delta = delta_m.clamp(-spacing * 0.85, spacing * 0.85);
-    let u = -0.5 * delta;
-    let denom = (half * half - u * u).max(1e-6);
-    u * (1.0 + (seat_dist * seat_dist) / denom).sqrt()
-}
-
 /// How far `setup`'s predicted left/right balance at the seat is from the measured one,
 /// dB RMS over the frequencies measured; `None` without any.
 #[must_use]
@@ -963,14 +799,7 @@ pub fn balance_error_db(model: &Model, setup: &Setup, balance: &[(f64, f64)]) ->
         return None;
     }
     let freqs: Vec<f64> = balance.iter().map(|b| b.0).collect();
-    Some(balance_error_with(
-        &Evaluator::new(model, &freqs),
-        setup,
-        balance,
-    ))
-}
-
-fn balance_error_with(eval: &Evaluator<'_>, setup: &Setup, balance: &[(f64, f64)]) -> f64 {
+    let eval = Evaluator::new(model, &freqs);
     let l = eval.level_db(&[setup.speakers[0]], setup.seat, SEAT_SPREAD_M);
     let r = eval.level_db(&[setup.speakers[1]], setup.seat, SEAT_SPREAD_M);
     let sum: f64 = balance
@@ -978,159 +807,7 @@ fn balance_error_with(eval: &Evaluator<'_>, setup: &Setup, balance: &[(f64, f64)
         .zip(l.iter().zip(&r))
         .map(|(b, (l, r))| (l - r - b.1).powi(2))
         .sum();
-    (sum / balance.len() as f64).sqrt()
-}
-
-/// Rooms and layouts that explain the measurement, the best first: the candidate rooms
-/// from the resonances heard ([`guess_rooms`]), each with the layout that best explains the
-/// evidence ([`guess_setup`]). `modes` gives the measured decay times, `typical_t60_s` the
-/// rest.
-#[must_use]
-pub fn guess(
-    heard: &[(f64, f64)],
-    evidence: Evidence<'_>,
-    modes: &[Mode],
-    typical_t60_s: f64,
-) -> Vec<Guess> {
-    // Each candidate room's layout search is independent: all at once.
-    let rooms = guess_rooms(heard, CANDIDATE_ROOMS);
-    let mut found: Vec<Guess> = crate::background::map(rooms, |room| {
-        guess_setup(room, evidence, &Model::new(room, modes, typical_t60_s))
-    })
-    .into_iter()
-    .flatten()
-    .collect();
-    found.sort_by(|a, b| a.score().total_cmp(&b.score()));
-    found
-}
-
-/// Candidate rooms [`guess`] tries.
-const CANDIDATE_ROOMS: usize = 8;
-
-/// The layout in `room` that best explains the evidence: the speakers side by side at the
-/// same distance from the wall behind them, the seat completing an equilateral triangle.
-/// The bass shape decides most of it; the left/right balance decides the side (the mirror
-/// image swaps which speaker is nearer a side wall, and so which is louder at a standing
-/// wave between the side walls).
-#[must_use]
-pub fn guess_setup(room: Room, evidence: Evidence<'_>, model: &Model) -> Option<Guess> {
-    let eval = Evaluator::new(model, &agreement_grid());
-    let at_modes = Evaluator::new(
-        model,
-        &evidence.balance.iter().map(|b| b.0).collect::<Vec<f64>>(),
-    );
-    let at_mono = Evaluator::new(
-        model,
-        &evidence.mono_sum.iter().map(|m| m.0).collect::<Vec<f64>>(),
-    );
-    let targets: Vec<Vec<f64>> = evidence
-        .responses
-        .iter()
-        .map(|m| ups_and_downs(&measured_on_grid(m, &eval.freqs)))
-        .collect();
-    let evaluate = |setup: &Setup| Guess {
-        setup: *setup,
-        agreement_db: (0..2)
-            .map(|c| agreement_with(&eval, &targets[c], setup.speakers[c], setup.seat))
-            .sum::<f64>()
-            / 2.0,
-        balance_error_db: (!evidence.balance.is_empty())
-            .then(|| balance_error_with(&at_modes, setup, evidence.balance)),
-        mono_sum_error_db: (!evidence.mono_sum.is_empty())
-            .then(|| mono_sum_error_with(&at_mono, setup, evidence.mono_sum)),
-    };
-    let delta_m = evidence.lr_distance_diff_m.unwrap_or(0.0);
-    let consider = |x: f64, mid: f64, spacing: f64, best: &mut Option<Guess>| {
-        // (The first of equally good layouts wins, as scanning them in order would.)
-        let seat_dist = spacing * 3f64.sqrt() / 2.0;
-        let seat_x = x + seat_dist;
-        let seat_y = mid + seat_offset_m(spacing, seat_dist, delta_m);
-        if mid - spacing / 2.0 < 0.15
-            || mid + spacing / 2.0 > room.width - 0.15
-            || seat_x > room.length - 0.3
-            || seat_y < 0.15
-            || seat_y > room.width - 0.15
-        {
-            return;
-        }
-        let setup = Setup {
-            room,
-            speakers: [
-                Point {
-                    x,
-                    y: mid - spacing / 2.0,
-                    z: 1.0,
-                },
-                Point {
-                    x,
-                    y: mid + spacing / 2.0,
-                    z: 1.0,
-                },
-            ],
-            seat: Point {
-                x: seat_x,
-                y: seat_y,
-                z: 1.1,
-            },
-        };
-        let g = evaluate(&setup);
-        if best.as_ref().is_none_or(|b| g.score() < b.score()) {
-            *best = Some(g);
-        }
-    };
-    // Coarse, then finer around the best.
-    let steps = |from: f64, to: f64, step: f64| {
-        let n = ((to - from) / step).floor().max(0.0) as usize;
-        (0..=n).map(move |i| from + i as f64 * step)
-    };
-    // Every distance from the wall on its own thread; the best of each, in order, so the
-    // result is the one a scan in that order finds.
-    let in_parallel = |rows: Vec<f64>, per_row: &(dyn Fn(f64, &mut Option<Guess>) + Sync)| {
-        crate::background::map(rows, |x| {
-            let mut best = None;
-            per_row(x, &mut best);
-            best
-        })
-        .into_iter()
-        .flatten()
-        .fold(None, |best: Option<Guess>, g| {
-            if best.as_ref().is_none_or(|b| g.score() < b.score()) {
-                Some(g)
-            } else {
-                best
-            }
-        })
-    };
-    let best = in_parallel(
-        steps(0.2, (room.length / 2.0).min(2.0), 0.2).collect(),
-        &|x, best| {
-            for mid in steps(0.6, room.width - 0.6, 0.2) {
-                for spacing in [1.0, 1.4, 1.8] {
-                    consider(x, mid, spacing, best);
-                }
-            }
-        },
-    );
-    let coarse = best?.setup;
-    let (x0, mid0) = (
-        coarse.speakers[0].x,
-        0.5 * (coarse.speakers[0].y + coarse.speakers[1].y),
-    );
-    let spacing0 = coarse.speakers[1].y - coarse.speakers[0].y;
-    let fine = in_parallel(steps(x0 - 0.15, x0 + 0.15, 0.05).collect(), &|x, best| {
-        for mid in steps(mid0 - 0.15, mid0 + 0.15, 0.05) {
-            for spacing in steps(spacing0 - 0.2, spacing0 + 0.2, 0.1) {
-                if x > 0.1 && spacing > 0.6 {
-                    consider(x, mid, spacing, best);
-                }
-            }
-        }
-    });
-    // A finer layout replaces the coarse one only when it is better.
-    match (best, fine) {
-        (Some(b), Some(f)) if f.score() < b.score() => Some(f),
-        (b, _) => b,
-    }
+    Some((sum / balance.len() as f64).sqrt())
 }
 
 #[cfg(test)]
@@ -1228,70 +905,74 @@ mod tests {
         assert_eq!(named.order, [1, 1, 0]);
     }
 
-    /// The model's own response for a known layout, as a measurement, is explained best by
-    /// that layout or its mirror image.
     #[test]
-    fn finds_the_layout_that_explains_a_measurement() {
-        let setup = corner_setup();
-        let model = Model::new(ROOM, &[], 0.8);
-        let freqs = grid(12.0, 200.0);
-        let measured: Vec<Response> = (0..2)
-            .map(|c| Response {
-                freqs: freqs.clone(),
-                db: model.level_db(&[setup.speakers[c]], setup.seat, &freqs, SEAT_SPREAD_M),
-            })
-            .collect();
-        let truth = agreement_db(&measured[1], &model, setup.speakers[1], setup.seat);
-        // Not quite 0: the measurement is read between the points of another grid.
-        assert!(truth < 0.1, "{truth}");
-        // The left/right balance at the lowest modes, as a measurement would give it.
-        let balance: Vec<(f64, f64)> = [32.7, 44.7]
-            .iter()
-            .map(|&hz| {
-                let l = model.level_db(&[setup.speakers[0]], setup.seat, &[hz], SEAT_SPREAD_M)[0];
-                let r = model.level_db(&[setup.speakers[1]], setup.seat, &[hz], SEAT_SPREAD_M)[0];
-                (hz, l - r)
-            })
-            .collect();
-        let evidence = Evidence {
-            responses: [&measured[0], &measured[1]],
-            balance: &balance,
-            mono_sum: &[],
-            lr_distance_diff_m: None,
+    fn bass_band_and_model_top_adapt_to_room_size() {
+        // Large living room (~5.6 m): keeps the classic ~25-61 Hz comparison / 80 Hz seat band
+        // and the 200 Hz mode ceiling.
+        let large = ROOM.bass_band();
+        assert!((25.0..=27.0).contains(&large.from_hz), "{large:?}");
+        assert!((60.0..=62.0).contains(&large.trusted_to_hz), "{large:?}");
+        assert!((78.0..=82.0).contains(&large.judged_to_hz), "{large:?}");
+        assert!((55.0..=60.0).contains(&large.balance_to_hz), "{large:?}");
+        assert_eq!(ROOM.model_top_hz(), MODEL_TOP_MIN_HZ);
+
+        // Small ~3 m room: shifts up onto its actual 55-120 Hz modes and raises the mode ceiling.
+        let small_room = Room {
+            length: 3.1,
+            width: 2.9,
+            height: 2.5,
         };
-        let g = guess_setup(ROOM, evidence, &model).expect("a layout");
-        let (found, fit) = (g.setup, g.agreement_db);
-        assert!(g.balance_error_db.expect("compared") < 1.0, "{g:?}");
-        // With the balance, the side is right too (not the mirror image).
-        let close = |a: f64, b: f64| (a - b).abs() < 0.25;
+        let small = small_room.bass_band();
+        assert!(small.from_hz >= 45.0 && small.from_hz <= 52.0, "{small:?}");
         assert!(
-            close(found.speakers[0].x, setup.speakers[0].x)
-                && close(found.seat.y, setup.seat.y)
-                && fit < 1.5,
-            "{found:?} fit {fit}"
+            small.trusted_to_hz >= 105.0 && small.trusted_to_hz <= 125.0,
+            "{small:?}"
+        );
+        assert!(
+            small.judged_to_hz >= 135.0 && small.judged_to_hz <= 150.0,
+            "{small:?}"
+        );
+        assert!(
+            small.balance_to_hz >= 95.0 && small.balance_to_hz <= 115.0,
+            "{small:?}"
+        );
+        assert!(
+            small_room.model_top_hz() > 240.0,
+            "top={}",
+            small_room.model_top_hz()
         );
     }
 
     #[test]
-    fn guesses_the_room_from_its_resonances() {
-        // What a corner setup in the real room showed: the lowest modes, with the weak
-        // 30.4 Hz one.
-        let heard = [
-            (30.4, 0.4),
-            (32.75, 1.0),
-            (45.0, 1.0),
-            (70.0, 0.6),
-            (83.4, 0.4),
-            (97.1, 0.5),
-            (120.8, 0.6),
-        ];
-        let rooms = guess_rooms(&heard, 8);
-        assert!(
-            rooms
-                .iter()
-                .any(|r| (r.length - 5.64).abs() < 0.08 && (r.width - 5.24).abs() < 0.08),
-            "{rooms:?}"
+    fn small_room_agreement_distinguishes_true_layout_from_wrong_box() {
+        let small = Room {
+            length: 3.1,
+            width: 2.9,
+            height: 2.5,
+        };
+        let setup = Setup::typical(small);
+        let true_model = Model::new(small, &[], 0.4);
+        let freqs = grid(15.0, 220.0);
+        let measured = Response {
+            freqs: freqs.clone(),
+            db: true_model.level_db(&[setup.speakers[0]], setup.seat, &freqs, SEAT_SPREAD_M),
+        };
+        let fit_true = agreement_db(&measured, &true_model, setup.speakers[0], setup.seat);
+        let wrong_room = Room {
+            length: 5.6,
+            width: 4.8,
+            height: 2.7,
+        };
+        let wrong_setup = Setup::typical(wrong_room);
+        let wrong_model = Model::new(wrong_room, &[], 0.4);
+        let fit_wrong = agreement_db(
+            &measured,
+            &wrong_model,
+            wrong_setup.speakers[0],
+            wrong_setup.seat,
         );
+        assert!(fit_true < 0.2, "true small room fit={fit_true:.2}");
+        assert!(fit_wrong > 3.0, "wrong big room fit={fit_wrong:.2}");
     }
 
     #[test]
@@ -1330,89 +1011,7 @@ mod tests {
     }
 
     #[test]
-    fn timing_offset_and_mono_sum_recover_off_center_seat_and_nodal_polarity() {
-        let model = Model::new(ROOM, &[], 0.8);
-        let spacing = 1.4;
-        let mid = 3.8;
-        let x = 0.8;
-        let seat_dist = spacing * 3f64.sqrt() / 2.0;
-        let true_off = 0.30; // seat 30 cm right of speakers' midline
-        let setup = Setup {
-            room: ROOM,
-            speakers: [
-                Point {
-                    x,
-                    y: mid - spacing / 2.0,
-                    z: 1.0,
-                },
-                Point {
-                    x,
-                    y: mid + spacing / 2.0,
-                    z: 1.0,
-                },
-            ],
-            seat: Point {
-                x: x + seat_dist,
-                y: mid + true_off,
-                z: 1.1,
-            },
-        };
-        let dist = |a: Point, b: Point| {
-            ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)).sqrt()
-        };
-        let delta_m = dist(setup.speakers[1], setup.seat) - dist(setup.speakers[0], setup.seat);
-        assert!(
-            (seat_offset_m(spacing, seat_dist, delta_m) - true_off).abs() < 1e-3,
-            "hyperbola seat offset mismatch"
-        );
-
-        let freqs = grid(12.0, 200.0);
-        let measured: Vec<Response> = (0..2)
-            .map(|c| Response {
-                freqs: freqs.clone(),
-                db: model.level_db(&[setup.speakers[c]], setup.seat, &freqs, SEAT_SPREAD_M),
-            })
-            .collect();
-        let modes_hz = [30.4, 32.7, 44.7];
-        let balance: Vec<(f64, f64)> = modes_hz
-            .iter()
-            .map(|&hz| {
-                let l = model.level_db(&[setup.speakers[0]], setup.seat, &[hz], SEAT_SPREAD_M)[0];
-                let r = model.level_db(&[setup.speakers[1]], setup.seat, &[hz], SEAT_SPREAD_M)[0];
-                (hz, l - r)
-            })
-            .collect();
-        let mono_sum: Vec<(f64, f64)> = modes_hz
-            .iter()
-            .map(|&hz| {
-                let hl = model.response(&[setup.speakers[0]], setup.seat, &[hz])[0];
-                let hr = model.response(&[setup.speakers[1]], setup.seat, &[hz])[0];
-                let db = super::super::power_to_db(
-                    (hl + hr).norm_sqr() / (hl.norm_sqr() + hr.norm_sqr()).max(1e-30),
-                )
-                .clamp(MONO_SUM_MIN_DB, MONO_SUM_MAX_DB);
-                (hz, db)
-            })
-            .collect();
-
-        let evidence = Evidence {
-            responses: [&measured[0], &measured[1]],
-            balance: &balance,
-            mono_sum: &mono_sum,
-            lr_distance_diff_m: Some(delta_m),
-        };
-        let g = guess_setup(ROOM, evidence, &model).expect("guess");
-        let got_off = g.setup.seat.y - 0.5 * (g.setup.speakers[0].y + g.setup.speakers[1].y);
-        assert!(
-            (got_off - true_off).abs() < 0.08,
-            "expected off-centre seat +{true_off:.2} m, got {got_off:+.2} m ({:?})",
-            g.setup
-        );
-        assert!(
-            g.mono_sum_error_db.expect("mono sum error") < 1.5,
-            "expected low L+R modal summation error: {g:?}"
-        );
-
+    fn mono_sum_error_distinguishes_in_phase_from_nodal_cancellation() {
         // Verify mono_sum decisively distinguishes speakers straddling a mode's nodal line
         // (cancelling (0,1,0)) from speakers on the same side of it (summing to +3 dB).
         let rect = Room {

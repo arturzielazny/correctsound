@@ -179,6 +179,10 @@ pub struct SimState {
     pub streams: u64,
     /// Named comparison presets exported into the simulated EQ host (`save_named_preset`).
     pub saved_presets: Vec<(String, EqSet)>,
+    /// Every preset the simulated EQ host holds, by name: installed, listened to, verified
+    /// or exported, in this session or (put here by a test) an earlier one, and the user's own
+    /// (put here by a test).
+    pub presets: Vec<String>,
 }
 
 impl Default for SimState {
@@ -193,6 +197,7 @@ impl Default for SimState {
             default_output: None,
             streams: 0,
             saved_presets: Vec::new(),
+            presets: Vec::new(),
         }
     }
 }

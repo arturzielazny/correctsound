@@ -147,7 +147,7 @@ pub struct MeasureState {
     /// Sink volume when the level was set.
     pub frozen_volume: Option<f64>,
     /// Incremented whenever measurements are accepted or cleared, so derived state
-    /// (designs, room guesses) can detect stale results even when sweep counts match.
+    /// (designs, room model) can detect stale results even when sweep counts match.
     pub generation: u64,
 }
 
@@ -449,7 +449,6 @@ impl App {
                 self.design_job = None;
                 self.saved_verify_job = None;
                 self.curiosities.clear();
-                self.room_job = None;
                 self.room.invalidate_measurement();
                 self.room_stale = false;
                 self.compare = super::CompareState::default();
@@ -621,7 +620,7 @@ impl App {
             level_spl: Some(self.level.set_spl().unwrap_or(self.level.target_spl)),
             needed_spl: self.level.room_noise.map(|_| self.level.target_spl),
             room_noise_spl: self.level.room_noise.map(|n| n.to_vec()),
-            room: self.room.setup().filter(|_| !self.room.showing_guess()),
+            room: self.room.setup().filter(|_| !self.room.showing_draft()),
             design_options: Some(self.design_options),
         };
         let result = self.session().and_then(|s| s.save_info(&info));
@@ -636,7 +635,7 @@ mod tests {
     use super::*;
     use crate::app::Options;
     use crate::app::keys::{KeyEvent, KeyModifiers};
-    use crate::dsp::roommodel::{Guess, Room, Setup};
+    use crate::dsp::roommodel::{Room, Setup};
 
     fn synthetic_analysis() -> SweepAnalysis {
         let sweep = Sweep::new(SweepParams::default());
@@ -688,20 +687,17 @@ mod tests {
         app.enter_compare();
         assert!(app.design.is_some());
         assert!(!app.curiosities.is_empty());
-        app.room.set_guesses(
-            gen_before,
-            vec![Guess {
-                setup: Setup::typical(Room {
-                    length: 5.0,
-                    width: 4.0,
-                    height: 2.6,
-                }),
-                agreement_db: 2.0,
-                balance_error_db: None,
-                mono_sum_error_db: None,
-            }],
+        app.room.load(
+            vec![Setup::typical(Room {
+                length: 5.0,
+                width: 4.0,
+                height: 2.6,
+            })],
+            None,
         );
-        assert!(app.room.guessed_for(gen_before));
+        app.refresh_room();
+        assert!(app.room.current().is_some());
+        assert!(app.room.yours_fit[0].is_some());
 
         app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
 
@@ -710,8 +706,8 @@ mod tests {
         assert!(app.measure.generation > gen_before);
         assert!(app.design.is_none());
         assert!(app.curiosities.is_empty());
-        assert!(app.room.guesses.is_empty());
-        assert!(!app.room.guessed_for(gen_before));
-        assert!(!app.room.guessed_for(app.measure.generation));
+        assert!(app.room.current().is_none());
+        assert_eq!(app.room.yours.len(), 1);
+        assert!(app.room.yours_fit[0].is_none());
     }
 }

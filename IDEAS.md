@@ -206,9 +206,9 @@ Stage 1 is done: <https://arturzielazny.github.io/correctsound/try/> runs the wi
 the simulated room in the browser, with the terminal's screens and keys (web/README.md has how).
 Next:
 
-- Work off the page's only thread. Entering the result screen holds the page for about 0.9 s
-  (the design and the room guess, which use every core in the installed app and run one after
-  the other here). A Web Worker running the same Rust would keep the page answering;
+- Work off the page's only thread. Entering the result screen holds the page for a moment
+  (designing the EQ methods, which uses every core in the installed app and runs sequentially
+  here). A Web Worker running the same Rust would keep the page answering;
   `src/background.rs` is the one place to change.
 - Download the session's files from the save step (they are kept in memory now), and keep
   sessions in the browser's storage between visits.
@@ -256,8 +256,8 @@ Next:
   encoded in parallel bands. The EQ fit placed its filters once per count (16 times over);
   it now places them once and refines each count, in parallel with the cross-validation
   folds (650 → 120–160 ms, the same filters to the bit), and runs in the background, a run
-  of keys designed once. The room is guessed in the background from the result screen on;
-  the "where to sit" map sorted the whole map for every pixel. Keys waiting in the
+  of keys designed once; the "where to sit" map no longer sorts the whole map for every pixel.
+  Keys waiting in the
   terminal are all taken before the next frame, a screen under an overlay is not drawn,
   and a review analyses its recordings in parallel (1.7 → 0.3 s). `tests/performance.rs`
   keeps it so. Next: draw a screen's charts in parallel (a placement frame is two of them).
@@ -267,18 +267,17 @@ Next:
   walls' first reflections. Each added mic position moves the mic 25 cm. `SimState` can
   unplug the mic, add outputs and change the default. `tests/scenarios.rs` uses it: a mic
   plugged in late, the wrong output (now named on the level step), and the room screen
-  finding a 5.64 × 5.24 m room and its right-hand corner from the measurement alone, which
-  first needed the guess to infer a length heard only through a wave around four walls.
+  reproducing a 5.64 × 5.24 m room and naming its 32.7 Hz side-to-side mode once entered.
 - **Ultrawide terminals**: charts wider than 256 cells are sent as tiles, because one
   kitty-protocol image (Unicode placeholders) spans at most 297 columns.
 - **Decay (waterfall) view** (`w`): cumulative spectral decay of the bass, and the notes
   that ring longest, also listed in the curiosities and `report.txt`.
 - **Room screen** (`r`): a rectangular-room modal model (Kuttruff) with the measured decay
-  times, compared with the measurement below 60 Hz (2–3 dB RMS on a real room with the true
-  layout, 7–8 with a typical one). It guesses the room and the layout from the measurement
-  (floor plan within 2 % on three real sessions), names the resonances, draws the plan with
-  each standing wave and where traps work, a seat map, and seat or setup moves predicted to
-  help, only when the model matches.
+  times, compared with the measurement across a bass band scaled to the room's fundamental
+  mode (2–3 dB RMS on a real room with the true layout, 7–8 with a wrong one). You enter your
+  room's dimensions with a tape measure (saved in config and with the session), and it names
+  the resonances, draws the plan with each standing wave and where traps work, a seat map, and
+  seat or setup moves predicted to help, only when the model matches.
 - **Room modes' true decay**: peaks from 20 to 150 Hz measured past the waterfall's
   400 ms, by energy decay (demodulated, steep backwards low-pass, Schroeder) and by peak
   width, merged over mic positions. On a real room both gave 1.7 s for a 33 Hz mode.

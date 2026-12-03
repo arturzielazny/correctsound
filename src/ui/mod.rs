@@ -44,6 +44,13 @@ pub fn draw(frame: &mut Frame<'_>, app: &App, gfx: &mut Graphics) {
         draw_footer(frame, footer, app);
         return;
     }
+    // `D`'s question takes the step's place until the next key.
+    if let Some(found) = &app.compare.delete_confirm {
+        frame.render_widget(ratatui::widgets::Clear, body);
+        compare::delete_presets(frame, body, app, found);
+        draw_footer(frame, footer, app);
+        return;
+    }
     match app.step {
         Step::Setup => setup::setup(frame, body, app),
         Step::Level => level::level(frame, body, app),
@@ -163,16 +170,23 @@ fn room_hints(app: &App) -> String {
     }
     let mut keys = vec!["↑/↓ number", "←/→ ±5 cm", "or type metres"];
     keys.push("m mirror");
-    keys.push("g/G other rooms");
-    match r.view {
-        crate::app::room::PlanView::Mode => {
-            keys.push("[ ] standing wave");
-            keys.push("v where to sit");
+    if !r.showing_draft() {
+        keys.push("n new room");
+    }
+    if r.entries().len() > 1 {
+        keys.push("g/G rooms");
+    }
+    if !r.showing_draft() {
+        match r.view {
+            crate::app::room::PlanView::Mode => {
+                keys.push("[ ] standing wave");
+                keys.push("v where to sit");
+            }
+            crate::app::room::PlanView::Seats => keys.push("v standing waves"),
         }
-        crate::app::room::PlanView::Seats => keys.push("v standing waves"),
     }
     keys.push("Tab speaker");
-    if !r.showing_guess() {
+    if !r.showing_draft() {
         keys.push("x delete");
     }
     keys.push("Esc close");
@@ -180,6 +194,9 @@ fn room_hints(app: &App) -> String {
 }
 
 fn hints(app: &App) -> String {
+    if app.compare.delete_confirm.is_some() {
+        return "y delete them   any other key keep them".to_owned();
+    }
     if app.overlay == Some(Overlay::Room) {
         return room_hints(app);
     }
@@ -244,10 +261,10 @@ fn step_hints(app: &App) -> &'static str {
             "↑/↓ row   l switch/stop   u stop   a install   v verify   b all 5   d view   Tab ch/L+R   p/t/h/f tune   Enter/q done"
         }
         Step::Compare if app.can_apply() && app.compare.applied().is_some() => {
-            "↑/↓ row   Space pick   l listen   v verify   b all 5   a install   u roll back   e export   d view   Tab ch/L+R   p/t/h/f tune   Enter/q keep"
+            "↑/↓ row   Space pick   l listen   v verify   b all 5   a install   u roll back   e export   D delete presets   d view   Tab ch/L+R   p/t/h/f tune   Enter/q keep"
         }
         Step::Compare if app.can_apply() => {
-            "↑/↓ row   Space pick   l listen   v verify   b all 5   a install   e export   d view   Tab ch/L+R   p/t/h/f tune   Enter/q done"
+            "↑/↓ row   Space pick   l listen   v verify   b all 5   a install   e export   D delete presets   d view   Tab ch/L+R   p/t/h/f tune   Enter/q done"
         }
         Step::Compare => {
             "↑/↓ row   Space pick   e export all   d view   Tab ch/L+R   p/t/h/f tune   x defaults   Enter/q done"

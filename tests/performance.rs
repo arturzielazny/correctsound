@@ -166,11 +166,7 @@ fn reviewing_answers_at_once() {
     });
     within("open a review", ms(t), REVIEW_MS);
     assert_eq!(app.step, Step::Compare);
-    within(
-        "its background work (room guess)",
-        settle(&mut app),
-        DESIGN_MS,
-    );
+    within("its background work", settle(&mut app), DESIGN_MS);
 
     let mut screen = Screen::new();
     let (took, sent) = screen.frame(&app);
@@ -213,8 +209,7 @@ fn reviewing_answers_at_once() {
     assert!(sent > 0, "the new design reaches the screen");
     assert!(sent <= FRAME_BYTES, "{sent} bytes");
 
-    // The room screen: guessed in the background since the review opened, so it opens at
-    // once; the result screen under it is not drawn.
+    // The room screen opens at once; the compare screen under it is not drawn.
     within(
         "key r (room screen)",
         press(&mut app, KeyCode::Char('r')),
@@ -229,7 +224,7 @@ fn reviewing_answers_at_once() {
         ("move a number (→)", KeyCode::Right),
         ("the next standing wave (])", KeyCode::Char(']')),
         ("where to sit (v)", KeyCode::Char('v')),
-        ("the next room (g)", KeyCode::Char('g')),
+        ("new room (n)", KeyCode::Char('n')),
     ] {
         let t = Instant::now();
         press(&mut app, key);

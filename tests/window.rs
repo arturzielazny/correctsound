@@ -199,7 +199,7 @@ fn the_window_draws_at_once() {
         ("move a number (→)", "", KeyCode::Right),
         ("the next standing wave (])", "", KeyCode::Char(']')),
         ("where to sit (v)", "room-seats", KeyCode::Char('v')),
-        ("the next room (g)", "", KeyCode::Char('g')),
+        ("new room (n)", "", KeyCode::Char('n')),
     ] {
         let t = Instant::now();
         press(&mut app, key);

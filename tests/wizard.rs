@@ -28,7 +28,7 @@ fn tick_until(app: &mut App, what: &str, timeout: Duration, done: impl Fn(&App) 
     }
 }
 
-/// Lets background work (a design, the room guess) finish, as the event loop would.
+/// Lets background work (a design) finish, as the event loop would.
 fn settle(app: &mut App) {
     tick_until(app, "background work", Duration::from_secs(20), |a| {
         !a.working()
@@ -448,41 +448,42 @@ fn full_wizard_on_simulator() {
         app.curiosities
     );
 
-    // The room screen: guessed from the measurement, then corrected with a tape measure.
+    // The room screen: starts on an unsaved starter room until the user enters dimensions,
+    // without running the room model on the made-up starter dimensions.
     press(&mut app, KeyCode::Char('r'));
     assert_eq!(app.overlay, Some(Overlay::Room));
-    assert_eq!(app.room.selected, room::Selected::Guess(0));
-    let guessed = app
-        .room
-        .setup()
-        .expect("a room guessed from the measurement");
-    assert!(guessed.room.is_valid(), "{guessed:?}");
-    assert!(app.room.guesses.len() > 1);
+    assert_eq!(app.room.selected, room::Selected::New);
+    assert!(app.room.current().is_none(), "no fake model on draft");
+    let starter = app.room.setup().expect("starter room");
+    assert!(starter.room.is_valid(), "{starter:?}");
     let screen = render(&app);
     assert!(
-        screen.contains("Guess 1: change a number")
+        screen.contains("Enter your room's dimensions")
             && screen.contains("Rooms")
-            && screen.contains("Standing waves")
+            && screen.contains("Measured resonances")
+            && screen.contains("Example layout")
             && screen.contains("What it means"),
         "{screen}"
     );
-    // g and G go through the list.
-    press(&mut app, KeyCode::Char('g'));
-    assert_eq!(app.room.selected, room::Selected::Guess(1));
-    press(&mut app, KeyCode::Char('G'));
-    assert_eq!(app.room.selected, room::Selected::Guess(0));
     // The first field is the room's length: typed in metres.
     for c in "5,64".chars() {
         press(&mut app, KeyCode::Char(c));
     }
     press(&mut app, KeyCode::Enter);
-    // Changing a guess makes it a room of your own; the guess stays on the list.
+    // Editing the starter saves it as your room 1.
     let entered = app.room.setup().expect("set");
     assert_eq!(entered.room.length, 5.64);
     assert_eq!(app.room.selected, room::Selected::Yours(0));
-    assert_eq!(app.room.guesses[0].setup, guessed);
     let screen = render(&app);
     assert!(screen.contains("Your room 1, saved"), "{screen}");
+    app.tick();
+    let screen = render(&app);
+    assert!(screen.contains("Standing waves"), "{screen}");
+    // n opens a fresh unsaved room; g switches back to your saved room.
+    press(&mut app, KeyCode::Char('n'));
+    assert_eq!(app.room.selected, room::Selected::New);
+    press(&mut app, KeyCode::Char('g'));
+    assert_eq!(app.room.selected, room::Selected::Yours(0));
     // ←/→ move the selected thing by 5 cm: the setup's distance from its side wall.
     for _ in 0..4 {
         press(&mut app, KeyCode::Down);
@@ -496,16 +497,16 @@ fn full_wizard_on_simulator() {
         (apart(&after) - apart(&before)).abs() < 1e-9,
         "the speakers move together"
     );
-    let (before, after) = (
-        room::Field::SideWall.get(&before),
-        room::Field::SideWall.get(&after),
-    );
+    let (before_y, after_y) = (before.speakers[0].y, after.speakers[0].y);
     assert_eq!(
         app.room.yours.len(),
         1,
         "the same room changed, not a new one"
     );
-    assert!((after - before - 0.05).abs() < 0.011, "{before} → {after}");
+    assert!(
+        (after_y - before_y - 0.05).abs() < 0.011,
+        "{before_y} → {after_y}"
+    );
     // Every standing wave can be shown, and where to sit instead.
     app.tick(); // the room screen is worked out once per frame
     let derived = app.room.current().expect("the model's view");
@@ -592,7 +593,7 @@ fn full_wizard_on_simulator() {
     assert!(!sim_eq(&app));
     let screen = render(&app);
     assert!(
-        screen.contains("Rolled back") && screen.contains("a installs again"),
+        screen.contains("Rolled back — a installs CS-02-"),
         "{screen}"
     );
     let summary = app.exit_summary().join("\n");
