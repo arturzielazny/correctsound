@@ -253,6 +253,12 @@ footer { border-top: 1px solid var(--line); padding: 40px 0 60px; color: var(--m
     <div class="eyebrow">What's new</div>
     <h2>Recent changes</h2>
     <dl class="changes">
+      <dt>3 Dec 2026</dt>
+      <dd><ul>
+        <li><b>Version 0.6.0.</b> Direct room entry on the Room screen (<kbd>r</kbd>): automatic room dimension guessing is removed in favour of entering your own dimensions with a tape measure. The screen starts on an unsaved example layout showing only your measured resonances and their half-wavelengths until you edit a number; editing saves it, <kbd>n</kbd> starts another room, and <kbd>g</kbd>/<kbd>G</kbd> switch between saved rooms. The modal comparison band, seat map and mode ceiling now scale with the room's lowest standing wave so small rooms are judged on their own modes (the pre-sweep timing chirp continues to measure L/R acoustic alignment).</li>
+        <li>Ordered EasyEffects preset names (<code>CS-01-261203-04-MinPhaseFIR-Natural</code>: install number, date, row on Compare, method and target) so EasyEffects lists each install's presets in the app's order. The Compare status line previews the preset names before you install and reports "Already installed" instead of creating a duplicate when the same selection and tuning are already installed.</li>
+        <li>Unused preset cleanup (<kbd>D</kbd> on Compare): lists every preset CorrectSound added to EasyEffects (installed, listened to, verified or exported, from this session or earlier) that nothing uses now, together with unreferenced <code>.irs</code> convolver kernels, and deletes only the listed items on <kbd>y</kbd>. Presets still in use (loaded, autoloaded, or what <kbd>u</kbd> rolls back to) and your own presets are never touched.</li>
+      </ul></dd>
       <dt>29 Nov 2026</dt>
       <dd><ul>
         <li><b>Version 0.5.0.</b> One unified Compare screen replaces separate Result and Save steps: all five correction methods are designed side by side right after measuring, ranked by bass error, peaks, decay and mono L+R summation. Switch rows with <kbd>↑</kbd>/<kbd>↓</kbd>, audition loudness-matched presets live (<kbd>l</kbd>), verify one method (<kbd>v</kbd>) or all five (<kbd>b</kbd>) through EasyEffects, pick one or more with <kbd>Space</kbd>, install (<kbd>a</kbd>), export (<kbd>e</kbd>) or roll back (<kbd>u</kbd>).</li>
