@@ -148,19 +148,23 @@ impl Biquad {
         }
     }
 
-    /// Complex frequency response `H(e^{jω})` at `freq`.
+    /// Complex frequency response `H(e^{jω})` at `freq`, evaluated in half-angle form
+    /// (`cos ω = 1 − 2 sin²(ω/2)`, `cos 2ω = 1 − 2 sin²ω`) so low-frequency poles/zeros never
+    /// suffer `1 − 2 + 1` floating-point cancellation.
     #[must_use]
     pub fn response(&self, rate: f64, freq: f64) -> Complex<f64> {
         let w = 2.0 * PI * freq / rate;
-        let (c1, s1) = (w.cos(), w.sin());
-        let (c2, s2) = ((2.0 * w).cos(), (2.0 * w).sin());
+        let sh = (0.5 * w).sin();
+        let sh2 = 2.0 * sh * sh;
+        let s1 = w.sin();
+        let s1_2 = 2.0 * s1 * s1;
         let num = Complex::new(
-            self.b0 + self.b1 * c1 + self.b2 * c2,
-            -(self.b1 * s1 + self.b2 * s2),
+            (self.b0 + self.b1 + self.b2) - self.b1 * sh2 - self.b2 * s1_2,
+            -s1 * ((self.b1 + 2.0 * self.b2) - 2.0 * self.b2 * sh2),
         );
         let den = Complex::new(
-            1.0 + self.a1 * c1 + self.a2 * c2,
-            -(self.a1 * s1 + self.a2 * s2),
+            (1.0 + self.a1 + self.a2) - self.a1 * sh2 - self.a2 * s1_2,
+            -s1 * ((self.a1 + 2.0 * self.a2) - 2.0 * self.a2 * sh2),
         );
         num / den
     }
@@ -171,16 +175,18 @@ impl Biquad {
         self.response(rate, freq).arg()
     }
 
-    /// Magnitude response in dB at `freq`.
+    /// Magnitude response in dB at `freq` (cancellation-free half-angle form).
     #[must_use]
     pub fn magnitude_db(&self, rate: f64, freq: f64) -> f64 {
         let w = 2.0 * PI * freq / rate;
-        let (c1, s1) = (w.cos(), w.sin());
-        let (c2, s2) = ((2.0 * w).cos(), (2.0 * w).sin());
-        let num_re = self.b0 + self.b1 * c1 + self.b2 * c2;
-        let num_im = -(self.b1 * s1 + self.b2 * s2);
-        let den_re = 1.0 + self.a1 * c1 + self.a2 * c2;
-        let den_im = -(self.a1 * s1 + self.a2 * s2);
+        let sh = (0.5 * w).sin();
+        let sh2 = 2.0 * sh * sh;
+        let s1 = w.sin();
+        let s1_2 = 2.0 * s1 * s1;
+        let num_re = (self.b0 + self.b1 + self.b2) - self.b1 * sh2 - self.b2 * s1_2;
+        let num_im = -s1 * ((self.b1 + 2.0 * self.b2) - 2.0 * self.b2 * sh2);
+        let den_re = (1.0 + self.a1 + self.a2) - self.a1 * sh2 - self.a2 * s1_2;
+        let den_im = -s1 * ((self.a1 + 2.0 * self.a2) - 2.0 * self.a2 * sh2);
         let num = num_re * num_re + num_im * num_im;
         let den = den_re * den_re + den_im * den_im;
         10.0 * (num / den).max(1e-30).log10()

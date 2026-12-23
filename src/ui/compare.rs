@@ -309,7 +309,7 @@ fn draw_leaderboard(
             method.label()
         )
     } else if app.designing() {
-        "Compare — updating all 5 methods…".to_owned()
+        "Compare — updating all 3 methods…".to_owned()
     } else if c.loading_saved {
         "Compare — loading saved verification measurements…".to_owned()
     } else if let Some(rec) = rec_text {
@@ -713,7 +713,7 @@ fn status_line(app: &App) -> Line<'static> {
             format!("{primary} (autoload) + {}", rest.join(", "))
         };
         let text = if next.is_empty() {
-            format!("{list} — e export all 5, Space toggle")
+            format!("{list} — e export all 3, Space toggle")
         } else {
             format!(
                 "a installs {} · l listen, v verify, Space toggle",
@@ -752,14 +752,14 @@ fn status_line(app: &App) -> Line<'static> {
             .map_or("highlighted", CorrectionMethod::label);
         let v_count = c.verified_count(key);
         let verify_hint = if v_count == 0 {
-            format!("v verify {who} (~25s) · b verify all 5 (~2m)")
+            format!("v verify {who} (~25s) · b verify all 3 (~1m)")
         } else if v_count < c.designs.len() {
             format!(
                 "v verify {who} · b verify remaining {}",
                 c.designs.len() - v_count
             )
         } else {
-            "all 5 verified · B re-verify".to_owned()
+            "all 3 verified · B re-verify".to_owned()
         };
         let text = match next.as_slice() {
             [] => format!("l listen live · {verify_hint} · Space pick · a install"),
@@ -780,14 +780,14 @@ fn status_line(app: &App) -> Line<'static> {
         Line::from(vec![
             Span::styled("  Predicted: ", Style::default().fg(ACCENT).bold()),
             Span::raw(format!(
-                "no EQ host running — ↑/↓ compare · e export all 5{where_saved}"
+                "no EQ host running — ↑/↓ compare · e export all 3{where_saved}"
             )),
         ])
     }
 }
 
 /// The presets `a` would install, the one it loads first (and, with more than one, sets to
-/// load automatically): "CS-07-…-02-TightPEQ-Natural (autoload) + CS-07-…-01-GentlePEQ-Natural".
+/// load automatically): "CS-07-…-02-TwoRegimePEQ-Natural (autoload) + CS-07-…-01-GentlePEQ-Natural".
 fn install_list(names: &[(CorrectionMethod, String)]) -> String {
     match names {
         [] => String::new(),
@@ -1479,7 +1479,7 @@ fn compare_response_curves(
     curves
 }
 
-/// Locked response Y-axis range across Raw + all 5 designs (and verified curve if active), so
+/// Locked response Y-axis range across Raw + all 3 designs (and verified curve if active), so
 /// stepping `↑/↓` across rows keeps curves visually pinned in place.
 fn locked_response_range(app: &App, active_verified: Option<&VerifiedEntry>) -> (f64, f64) {
     let mut curves = Vec::new();

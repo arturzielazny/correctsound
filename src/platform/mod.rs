@@ -140,6 +140,69 @@ impl PresetCleanup {
     }
 }
 
+/// One aspect of whether the EQ host is configured for seamless multi-output playback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostCheck {
+    pub label: String,
+    pub detail: String,
+    pub ok: bool,
+}
+
+/// Health of the EQ host's routing and fallback configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EqHostStatus {
+    /// True when all checks pass (follows default output, processes streams, `Flat` fallback).
+    pub ready: bool,
+    pub checks: Vec<HostCheck>,
+}
+
+/// An automatic output-to-preset rule stored in the EQ host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresetAutoload {
+    /// Stable device identifier (`Device::name`).
+    pub device: String,
+    /// Human-readable device description (`Device::description`).
+    pub description: String,
+    /// Port or profile label within the device, when the host distinguishes ports.
+    pub route: String,
+}
+
+impl PresetAutoload {
+    /// Concise human-readable label for the output and port this rule targets.
+    #[must_use]
+    pub fn target_label(&self) -> String {
+        match (self.description.is_empty(), self.route.is_empty()) {
+            (false, false) if !self.description.contains(&self.route) => {
+                format!("{} ({})", self.description, self.route)
+            }
+            (false, _) => self.description.clone(),
+            (true, false) => format!("{} ({})", self.device, self.route),
+            (true, true) => self.device.clone(),
+        }
+    }
+}
+
+/// One output preset stored in the EQ host, with its contents and live role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresetEntry {
+    pub name: String,
+    /// Plain-language summary of the filters or plugins inside this preset.
+    pub summary: String,
+    /// True when this preset is currently loaded in the EQ host.
+    pub active: bool,
+    /// True when the EQ host loads this preset for outputs without an autoload rule.
+    pub is_fallback: bool,
+    /// Outputs/ports configured to load this preset automatically.
+    pub autoloads: Vec<PresetAutoload>,
+}
+
+/// Complete snapshot of the EQ host's configuration and all its output presets.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PresetCatalog {
+    pub status: EqHostStatus,
+    pub presets: Vec<PresetEntry>,
+}
+
 /// Everything the wizard needs from the operating system, real or simulated.
 ///
 /// Implementations register an undo step with [`crate::restore`] before every change they
@@ -295,6 +358,55 @@ pub trait System: Send {
     ///
     /// Fails if there is no EQ host, or a preset or filter file cannot be removed.
     fn delete_unused_presets(&mut self, agreed: &PresetCleanup) -> Result<PresetCleanup>;
+
+    /// Lists all output presets in the EQ host alongside its multi-output routing status.
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is no EQ host or its files cannot be read.
+    fn preset_catalog(&mut self) -> Result<PresetCatalog>;
+
+    /// Configures the EQ host for seamless multi-output playback: follow the system default
+    /// output, process application streams automatically, ensure a `Flat` pass-through preset
+    /// exists as the fallback for uncalibrated outputs, and switch the system default output
+    /// away from any virtual EQ sink onto `preferred_sink` (or the active hardware output).
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is no EQ host or its settings cannot be updated.
+    fn configure_eq_host(&mut self, preferred_sink: Option<&Device>) -> Result<String>;
+
+    /// Loads an existing output preset `name` in the EQ host and disables global bypass.
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is no EQ host, it is not running, or `name` does not exist.
+    fn activate_preset(&mut self, name: &str) -> Result<()>;
+
+    /// Configures the EQ host to load `preset` automatically whenever `sink` becomes active.
+    /// Returns a human-readable description of the target output/port.
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is no EQ host or the autoload rule cannot be written.
+    fn set_preset_autoload(&mut self, preset: &str, sink: &Device) -> Result<String>;
+
+    /// Removes autoload rules pointing to `preset` (only for `sink` when `sink` matches one of
+    /// its rules, otherwise all rules pointing to `preset`). Returns how many rules were removed.
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is no EQ host or an autoload file cannot be removed.
+    fn clear_preset_autoload(&mut self, preset: &str, sink: Option<&Device>) -> Result<usize>;
+
+    /// Deletes output preset `name` from the EQ host, removing any autoload rules pointing to
+    /// it and any orphaned CorrectSound FIR filter file. Refuses to delete `Flat` while it is
+    /// the active fallback preset.
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is no EQ host, `name` is the active `Flat` fallback, or removal fails.
+    fn delete_preset(&mut self, name: &str) -> Result<String>;
 }
 
 /// The real system on the platform the app was built for.
@@ -419,6 +531,30 @@ impl System for Unsupported {
     }
 
     fn delete_unused_presets(&mut self, _agreed: &PresetCleanup) -> Result<PresetCleanup> {
+        unsupported()
+    }
+
+    fn preset_catalog(&mut self) -> Result<PresetCatalog> {
+        unsupported()
+    }
+
+    fn configure_eq_host(&mut self, _preferred_sink: Option<&Device>) -> Result<String> {
+        unsupported()
+    }
+
+    fn activate_preset(&mut self, _name: &str) -> Result<()> {
+        unsupported()
+    }
+
+    fn set_preset_autoload(&mut self, _preset: &str, _sink: &Device) -> Result<String> {
+        unsupported()
+    }
+
+    fn clear_preset_autoload(&mut self, _preset: &str, _sink: Option<&Device>) -> Result<usize> {
+        unsupported()
+    }
+
+    fn delete_preset(&mut self, _name: &str) -> Result<String> {
         unsupported()
     }
 }

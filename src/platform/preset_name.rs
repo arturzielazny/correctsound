@@ -10,11 +10,145 @@
 
 use chrono::NaiveDate;
 
+/// Name of the empty pass-through preset used as fallback for outputs without EQ.
+pub const FLAT: &str = "Flat";
+
 const PREFIX: &str = "CS";
 /// The prefix of earlier versions' presets.
 const OLD_PREFIX: &str = "CoSo";
 /// The presets written over each time, after [`PREFIX`].
 const KINDS: [&str; 3] = ["Listen", "Verify", "Compare"];
+
+/// How CorrectSound created a preset, parsed from its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresetOrigin {
+    /// Installed by the user (`CS-07-…` or `CoSo-010-…`).
+    Installed,
+    /// Temporary live-listening preset (`CS-Listen-…`).
+    Listen,
+    /// Temporary verification preset (`CS-Verify-…`).
+    Verify,
+    /// Exported comparison preset (`CS-Compare-…`).
+    Compare,
+}
+
+/// Structured information decoded from a CorrectSound preset name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedName {
+    pub origin: PresetOrigin,
+    pub install_number: Option<u32>,
+    pub date: Option<NaiveDate>,
+    /// Human-readable method and target summary (e.g. `"Mixed-phase FIR · Natural"`).
+    pub label: Option<String>,
+}
+
+/// Decodes a CorrectSound preset name (`CS-…` or earlier `CoSo-…`), if it is one.
+#[must_use]
+pub fn parse_info(name: &str) -> Option<ParsedName> {
+    if let Some(rest) = name.strip_prefix(PREFIX).and_then(|r| r.strip_prefix('-')) {
+        for (prefix, origin) in [
+            ("Listen-", PresetOrigin::Listen),
+            ("Verify-", PresetOrigin::Verify),
+            ("Compare-", PresetOrigin::Compare),
+        ] {
+            if let Some(tail) = rest.strip_prefix(prefix) {
+                let tag = tail
+                    .split_once('-')
+                    .filter(|(row, _)| row.len() == 2 && row.bytes().all(|b| b.is_ascii_digit()))
+                    .map_or(tail, |(_, t)| t);
+                return Some(ParsedName {
+                    origin,
+                    install_number: None,
+                    date: None,
+                    label: humanize_tag(tag),
+                });
+            }
+        }
+        let mut parts = rest.splitn(4, '-');
+        let (num_s, date_s, row_s) = (parts.next()?, parts.next()?, parts.next()?);
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if num_s.len() >= 2
+            && digits(num_s)
+            && date_s.len() == 6
+            && digits(date_s)
+            && row_s.len() == 2
+            && digits(row_s)
+        {
+            let install_number = num_s.parse().ok();
+            let date = NaiveDate::parse_from_str(date_s, "%y%m%d").ok();
+            let label = parts.next().and_then(humanize_tag);
+            return Some(ParsedName {
+                origin: PresetOrigin::Installed,
+                install_number,
+                date,
+                label,
+            });
+        }
+    }
+    if let Some(rest) = name
+        .strip_prefix(OLD_PREFIX)
+        .and_then(|r| r.strip_prefix('-'))
+    {
+        for (prefix, origin) in [
+            ("Listen-", PresetOrigin::Listen),
+            ("Verify-", PresetOrigin::Verify),
+            ("Compare-", PresetOrigin::Compare),
+        ] {
+            if let Some(tail) = rest.strip_prefix(prefix) {
+                return Some(ParsedName {
+                    origin,
+                    install_number: None,
+                    date: None,
+                    label: humanize_tag(tail),
+                });
+            }
+        }
+        let mut parts = rest.splitn(3, '-');
+        let num_s = parts.next()?;
+        let second = parts.next();
+        let install_number = num_s.parse::<u32>().ok();
+        let date = second.and_then(|d| {
+            NaiveDate::parse_from_str(d, "%d%m%Y")
+                .or_else(|_| NaiveDate::parse_from_str(d, "%y%m%d"))
+                .ok()
+        });
+        let label = match (date, second, parts.next()) {
+            (Some(_), _, tag) => tag.and_then(humanize_tag),
+            (None, Some(tag), None) => humanize_tag(tag),
+            (None, Some(a), Some(b)) => humanize_tag(&format!("{a}-{b}")),
+            (None, None, _) => None,
+        };
+        return Some(ParsedName {
+            origin: PresetOrigin::Installed,
+            install_number,
+            date,
+            label,
+        });
+    }
+    None
+}
+
+fn humanize_tag(tag: &str) -> Option<String> {
+    let trimmed = tag.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (method_raw, rest) = trimmed.split_once('-').unwrap_or((trimmed, ""));
+    let method = match method_raw {
+        "GentlePEQ" => "Gentle PEQ",
+        "TightPEQ" => "Tight PEQ",
+        "TwoRegimePEQ" => "Two-Regime PEQ",
+        "MinPhaseFIR" => "Min-phase FIR",
+        "MixedPhaseFIR" => "Mixed-phase FIR",
+        "Raw" => "Raw (no EQ)",
+        other => other,
+    };
+    if rest.is_empty() {
+        Some(method.to_owned())
+    } else {
+        Some(format!("{method} · {}", rest.replace('-', " ")))
+    }
+}
 
 /// The name of an installed preset: install `number`, `date`, the method's `row` in the app
 /// (1 for the first method) and `tag`, the method and tuning (`MinPhaseFIR-Natural`).

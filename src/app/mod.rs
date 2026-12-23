@@ -7,6 +7,7 @@ pub mod keys;
 pub mod level;
 pub mod measure;
 pub mod placement;
+pub mod presets;
 pub mod room;
 mod setup;
 
@@ -23,6 +24,7 @@ pub use compare::{CompareChart, CompareState, VerifiedEntry, VerifyQueue};
 pub use level::{LevelPhase, LevelState};
 pub use measure::{MeasureState, Purpose, SweepTarget};
 pub use placement::PlacementState;
+pub use presets::PresetsState;
 
 use crate::audio::sim::{SimConfig, SimState};
 use crate::audio::{AudioBackend, Channel};
@@ -48,6 +50,8 @@ pub struct Options {
     pub sink: Option<String>,
     /// Open this saved session for review instead of measuring.
     pub review: Option<PathBuf>,
+    /// Open directly in the preset manager (`correctsound presets`), without measuring.
+    pub presets_only: bool,
     /// The simulated room and speakers, when simulating ([`SimConfig::living_room`] if not
     /// set).
     pub sim_config: Option<SimConfig>,
@@ -66,6 +70,8 @@ pub enum Overlay {
     Decay,
     /// The room seen from above: its standing waves, the speakers and the seat.
     Room,
+    /// EQ host presets, output assignments, and multi-output `Flat` fallback configuration.
+    Presets,
 }
 
 /// Wizard steps, in order.
@@ -223,6 +229,8 @@ pub struct App {
     pub shown: Shown,
 
     pub compare: CompareState,
+    pub presets: PresetsState,
+    pub(super) preset_ledger: crate::preset_meta::PresetLedger,
     session: Option<Session>,
 }
 
@@ -321,6 +329,11 @@ impl App {
             .unwrap_or_default();
         let orientation = config.orientation;
         let simulated = matches!(env, Env::Sim { .. });
+        let preset_ledger = if simulated {
+            crate::preset_meta::PresetLedger::default()
+        } else {
+            crate::preset_meta::PresetLedger::load()
+        };
         let last_measured_sink = Session::list()
             .into_iter()
             .find(|(_, info)| info.simulated == simulated)
@@ -363,6 +376,8 @@ impl App {
             view_channel: 0,
             shown: Shown::Both,
             compare: CompareState::default(),
+            presets: PresetsState::default(),
+            preset_ledger,
             session: None,
         };
         if app.options.simulate
@@ -385,6 +400,9 @@ impl App {
             && let Err(e) = app.open_session(&dir)
         {
             app.set_error(&e);
+        }
+        if app.options.presets_only {
+            app.open_presets();
         }
         app
     }
@@ -725,6 +743,10 @@ impl App {
     fn key_overlay(&mut self, code: KeyCode) {
         if self.overlay == Some(Overlay::Room) {
             self.key_room(code);
+            return;
+        }
+        if self.overlay == Some(Overlay::Presets) {
+            self.key_presets(code);
             return;
         }
         match (code, self.overlay) {

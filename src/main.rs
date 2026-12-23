@@ -98,6 +98,8 @@ fn over_ssh() -> bool {
 enum Command {
     /// Show the mic, outputs and EasyEffects state that preflight sees.
     Devices,
+    /// Manage EQ host presets, output assignments, and the Flat fallback preset.
+    Presets,
     /// Print the room's sound level from the mic for a few seconds (plays nothing).
     Meter {
         /// How long to measure.
@@ -143,6 +145,15 @@ fn main() -> Result<()> {
     let screen = Screen::chosen(&cli);
     match cli.command {
         Some(Command::Devices) => devices(),
+        Some(Command::Presets) => wizard(
+            Options {
+                simulate: cli.simulate,
+                sink: cli.sink,
+                presets_only: true,
+                ..Options::default()
+            },
+            screen,
+        ),
         Some(Command::Sessions) => {
             sessions();
             Ok(())

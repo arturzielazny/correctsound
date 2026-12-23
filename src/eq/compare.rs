@@ -8,9 +8,11 @@
 use std::f64::consts::TAU;
 use std::fmt::Write as _;
 
+use super::FilterKind;
 use super::fit::Design;
 use super::method::{CorrectionMethod, DesignContext, design_with_context};
 use super::target::DesignOptions;
+use super::two_regime::ALLPASS_HEADROOM_DB;
 use crate::analysis::Responses;
 use crate::dsp::phase::wrap_pi;
 use crate::dsp::spectrum::{Response, Smoothing, grid, smooth_power};
@@ -60,6 +62,22 @@ pub fn loudness_match_designs(
         let shape_r = d.eq.shape_db(1, &freqs);
         let tl = d.eq.trim_db[0];
         let tr = d.eq.trim_db[1];
+        let ap_l = if d.eq.channels[0]
+            .iter()
+            .any(|f| f.kind == FilterKind::AllPass)
+        {
+            ALLPASS_HEADROOM_DB
+        } else {
+            0.0
+        };
+        let ap_r = if d.eq.channels[1]
+            .iter()
+            .any(|f| f.kind == FilterKind::AllPass)
+        {
+            ALLPASS_HEADROOM_DB
+        } else {
+            0.0
+        };
         // Pink-weighted stereo in-room power in 300–3000 Hz (on log-spaced grid, uniform bin
         // weights already represent equal energy per octave = pink weighting!).
         let mut p_sum = 0.0;
@@ -68,7 +86,7 @@ pub fn loudness_match_designs(
         for (i, &f) in freqs.iter().enumerate() {
             let gl = shape_l[i] + tl;
             let gr = shape_r[i] + tr;
-            max_g = max_g.max(gl).max(gr);
+            max_g = max_g.max(gl + ap_l).max(gr + ap_r);
             if (300.0..=3_000.0).contains(&f) {
                 let pl = db_to_power(measured[0].fit.at(f) + gl);
                 let pr = db_to_power(measured[1].fit.at(f) + gr);

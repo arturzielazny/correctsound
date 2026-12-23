@@ -63,6 +63,7 @@ impl App {
             KeyCode::Up if n > 0 => self.sink_index = (self.sink_index + n - 1) % n,
             KeyCode::Down if n > 0 => self.sink_index = (self.sink_index + 1) % n,
             KeyCode::Char('r') => self.poll_devices(),
+            KeyCode::Char('p' | 'o') => self.open_presets(),
             KeyCode::Char(c)
                 if editing && (c.is_ascii_digit() || c == '-') && self.serial_input.len() < 9 =>
             {

@@ -165,6 +165,17 @@ pub fn easyeffects_preset(eq: &EqSet) -> Value {
     })
 }
 
+/// An EasyEffects 8.x pass-through output preset with no plugins loaded.
+#[must_use]
+pub fn easyeffects_flat_preset() -> Value {
+    json!({
+        "output": {
+            "blocklist": [],
+            "plugins_order": [],
+        }
+    })
+}
+
 /// An EasyEffects 8.x output preset running the Convolver plugin on `kernel_name`.
 ///
 /// `kernel_name` is the filename stem of `<kernel_name>.irs` inside EasyEffects' `irs/`

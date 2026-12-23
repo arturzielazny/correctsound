@@ -1,4 +1,4 @@
-//! End-to-end tests of the unified Step 4 (`Compare`) screen: immediate predicted 5-method
+//! End-to-end tests of the unified Step 4 (`Compare`) screen: immediate predicted 3-method
 //! comparison, single-method (`v`) and full (`b`) mic verification, incremental cancel (`s`),
 //! option-keyed verification cache (`p`/`P`), live A/B audition (`l`), multi-preset install
 //! (`Space` + `a`) under names in the screen's order, multi-method file & preset export (`e`),
@@ -114,7 +114,7 @@ fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.step, Step::Compare);
 
-    // All 5 methods are immediately designed & loudness-matched on entry, showing predicted
+    // All 3 methods are immediately designed & loudness-matched on entry, showing predicted
     // metrics and rich Step-4 details (EQ curves + filter table + Tune controls).
     assert_eq!(app.compare.designs.len(), CorrectionMethod::ALL.len());
     let start_method = app
@@ -163,7 +163,7 @@ fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
     press(&mut app, KeyCode::Char('d')); // back to ResponseEq
     let _ = render(&app); // restore wide layout flag
 
-    // Export all 5 loudness-matched methods to disk + EQ host presets with `e` (keeps autoload untouched).
+    // Export all 3 loudness-matched methods to disk + EQ host presets with `e` (keeps autoload untouched).
     press(&mut app, KeyCode::Char('e'));
     assert!(app.compare.error.is_none(), "{:?}", app.compare.error);
     assert_eq!(
@@ -240,7 +240,7 @@ fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
         1
     );
 
-    // Now run `b` to verify the remaining 4 unverified methods (skipping already-verified Classic!).
+    // Now run `b` to verify the remaining 2 unverified methods (skipping already-verified Classic!).
     let t_b = Instant::now();
     press(&mut app, KeyCode::Char('b'));
     assert!(
@@ -259,7 +259,7 @@ fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
     );
     tick_until(
         &mut app,
-        "verify remaining 4",
+        "verify remaining 2",
         Duration::from_secs(60),
         |a| !a.compare.verifying(),
     );
@@ -349,9 +349,9 @@ fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
     let (number, date) = app.compare.next_preset.expect("next preset number");
     assert_eq!(number, 4);
     let date = date.format("%y%m%d");
-    let tight = format!("CS-04-{date}-02-TightPEQ-Natural");
+    let two_regime = format!("CS-04-{date}-02-TwoRegimePEQ-Natural");
     let gentle = format!("CS-04-{date}-01-GentlePEQ-Natural");
-    let picked = format!("a installs {tight} (autoload) + {gentle}");
+    let picked = format!("a installs {two_regime} (autoload) + {gentle}");
     let screen = render_size(&app, 200, 44);
     assert!(screen.contains(&picked), "{screen}");
     press(&mut app, KeyCode::Char('a'));
@@ -362,7 +362,7 @@ fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
         .expect("primary pick installed")
         .preset_name
         .clone();
-    assert_eq!(applied_name, tight);
+    assert_eq!(applied_name, two_regime);
     assert_eq!(
         app.compare.extra_installed(),
         [(CorrectionMethod::Classic, gentle.clone())]
@@ -370,14 +370,16 @@ fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
     // The same picks again are already installed, and `a` says so without a second copy.
     let screen = render_size(&app, 200, 44);
     assert!(
-        screen.contains(&format!("Already installed: \"{tight}\" (+ {gentle})")),
+        screen.contains(&format!("Already installed: \"{two_regime}\" (+ {gentle})")),
         "{screen}"
     );
     let presets = sim.lock().expect("lock").presets.clone();
     press(&mut app, KeyCode::Char('a'));
     assert_eq!(
         app.message.as_deref(),
-        Some(format!("{tight} is already installed in EasyEffects. Nothing changed.").as_str())
+        Some(
+            format!("{two_regime} is already installed in EasyEffects. Nothing changed.").as_str()
+        )
     );
     assert_eq!(sim.lock().expect("lock").presets, presets);
     // Other picks name the next install.
@@ -457,7 +459,7 @@ fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
     );
     let mut unused: Vec<String> = held
         .iter()
-        .filter(|n| **n != tight && !users.contains(&n.as_str()))
+        .filter(|n| **n != two_regime && !users.contains(&n.as_str()))
         .cloned()
         .collect();
     unused.sort();
@@ -465,13 +467,13 @@ fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
     press(&mut app, KeyCode::Char('D'));
     let asked = app.compare.delete_confirm.clone().expect("D asks first");
     assert_eq!(asked.deleted, unused);
-    assert_eq!(asked.kept, std::slice::from_ref(&tight));
+    assert_eq!(asked.kept, std::slice::from_ref(&two_regime));
     for (cols, rows) in [(80, 24), (360, 68)] {
         let screen = render_size(&app, cols, rows);
         assert!(
             screen.contains("Delete CorrectSound's presets?")
                 && screen.contains("y delete them")
-                && screen.contains(&format!("{tight} stays")),
+                && screen.contains(&format!("{two_regime} stays")),
             "{screen}"
         );
     }
@@ -498,7 +500,7 @@ fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
     let st = sim.lock().expect("lock");
     let mut left = st.presets.clone();
     left.sort();
-    assert_eq!(left, [tight.as_str(), "CS-Rock", "Music"]);
+    assert_eq!(left, [two_regime.as_str(), "CS-Rock", "Music"]);
     assert!(st.saved_presets.is_empty());
     assert!(st.eq.is_some(), "the installed EQ still plays");
     drop(st);
@@ -507,7 +509,7 @@ fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
     assert_eq!(
         app.message,
         Some(format!(
-            "Deleted {} presets from EasyEffects. {tight} stays: it is still in use.",
+            "Deleted {} presets from EasyEffects. {two_regime} stays: it is still in use.",
             unused.len()
         ))
     );
@@ -572,7 +574,7 @@ fn enter_guard_warns_before_quitting_uninstalled_and_no_host_degrades_to_export(
         press(&mut app, KeyCode::Char(key));
         assert!(app.message.is_some(), "expected helpful message for {key}");
     }
-    // `e` exports all 5 methods cleanly to disk even without an EQ host.
+    // `e` exports all 3 methods cleanly to disk even without an EQ host.
     press(&mut app, KeyCode::Char('e'));
     assert!(app.compare.error.is_none(), "{:?}", app.compare.error);
     assert!(app.compare.exported_presets.is_empty());

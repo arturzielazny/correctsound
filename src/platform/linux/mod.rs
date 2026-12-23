@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, bail};
 
 use super::{
-    Applied, Device, Devices, EqHost, GainSetting, InputGain, Job, PresetCleanup, Routing, System,
+    Applied, Device, Devices, EqHost, GainSetting, InputGain, Job, PresetCatalog, PresetCleanup,
+    Routing, System, preset_name,
 };
 use crate::audio::{AudioBackend, Route};
 use crate::eq::EqSet;
@@ -50,6 +51,9 @@ pub struct Linux {
     original_bypass: Arc<Mutex<Option<bool>>>,
     /// EasyEffects before the first apply, for a roll-back.
     before_apply: Option<easyeffects::Before>,
+    /// Most recent preset loaded by CorrectSound in this session (bridges any delay before
+    /// EasyEffects flushes `easyeffectsrc`).
+    active_preset_override: Option<String>,
 }
 
 impl Linux {
@@ -81,10 +85,26 @@ impl Linux {
             .iter()
             .flat_map(|b| b.preset.clone())
             .collect();
+        keep.extend(self.active_preset_override.clone());
         if easyeffects::running() {
             keep.extend(easyeffects::last_output_preset());
         }
         keep
+    }
+
+    fn autoload_target_for(sink: &Device) -> Option<easyeffects::AutoloadTarget> {
+        let route = pipewire::Dump::load()
+            .ok()
+            .and_then(|d| d.route_description(&sink.name))
+            .or_else(|| {
+                easyeffects::existing_route_for_device(&easyeffects::data_dir(), &sink.name)
+            })
+            .or_else(|| (!sink.description.is_empty()).then(|| sink.description.clone()))?;
+        Some(easyeffects::AutoloadTarget {
+            device: sink.name.clone(),
+            description: sink.description.clone(),
+            route,
+        })
     }
 }
 
@@ -298,15 +318,16 @@ impl System for Linux {
         backup_parent: &Path,
         sink: &Device,
     ) -> Result<Applied> {
-        let target = pipewire::Dump::load()
-            .ok()
-            .and_then(|d| d.route_description(&sink.name))
-            .map(|route| easyeffects::AutoloadTarget {
-                device: sink.name.clone(),
-                description: sink.description.clone(),
-                route,
-            });
         let before = self.take_or_capture_before()?;
+        if let Err(e) = easyeffects::ensure_backup_dir(backup_parent) {
+            self.before_apply = Some(before);
+            return Err(e);
+        }
+        if let Err(e) = easyeffects::ensure_multi_output_setup(backup_parent, Some(sink), true) {
+            self.before_apply = Some(before);
+            return Err(e);
+        }
+        let target = Self::autoload_target_for(sink);
         let (applied, file) = match easyeffects::apply(
             eq,
             name,
@@ -320,6 +341,7 @@ impl System for Linux {
                 return Err(e);
             }
         };
+        self.active_preset_override = Some(name.to_owned());
         self.before_apply = Some(easyeffects::Before {
             autoload: before.autoload.or(file),
             ..before
@@ -362,12 +384,14 @@ impl System for Linux {
                 return Err(e);
             }
         };
+        self.active_preset_override = Some(name.to_owned());
         self.before_apply = Some(before);
         Ok(applied)
     }
 
     fn reload_preset(&mut self, applied: &Applied) -> Result<()> {
         easyeffects::reload_preset(&applied.preset_name)?;
+        self.active_preset_override = Some(applied.preset_name.clone());
         crate::restore::forget("easyeffects-temp");
         Ok(())
     }
@@ -376,8 +400,10 @@ impl System for Linux {
         let Some(before) = self.before_apply.take() else {
             bail!("nothing has been installed to roll back");
         };
+        let prev_preset = before.preset.clone();
         let done = easyeffects::undo(&before, applied)
             .inspect_err(|_| self.before_apply = Some(before))?;
+        self.active_preset_override = prev_preset;
         crate::restore::forget("easyeffects-bypass");
         crate::restore::forget("easyeffects-temp");
         Ok(done)
@@ -402,5 +428,131 @@ impl System for Linux {
             &self.presets_to_keep(),
             agreed,
         )
+    }
+
+    fn preset_catalog(&mut self) -> Result<PresetCatalog> {
+        let config = easyeffects::config_dir();
+        let data = easyeffects::data_dir();
+        let settings = easyeffects::HostSettings::load(&config, &data);
+        let dump = pipewire::Dump::load().ok();
+        let sinks = dump
+            .as_ref()
+            .map_or_else(Vec::new, pipewire::Dump::hardware_sinks);
+        let default_sink = dump.as_ref().and_then(pipewire::Dump::default_sink);
+        let status = easyeffects::host_status(&settings, default_sink.as_deref(), &sinks);
+        Ok(easyeffects::catalog(
+            &config,
+            &data,
+            status,
+            self.active_preset_override.as_deref(),
+        ))
+    }
+
+    fn configure_eq_host(&mut self, preferred_sink: Option<&Device>) -> Result<String> {
+        let dump = pipewire::Dump::load().ok();
+        let fallback_sink = preferred_sink.cloned().or_else(|| {
+            let d = dump.as_ref()?;
+            d.easyeffects_output()
+                .and_then(|n| d.node_by_name(&n))
+                .or_else(|| d.hardware_sinks().into_iter().next())
+        });
+        let backup_parent = crate::paths::data_dir();
+        let actions =
+            easyeffects::ensure_multi_output_setup(&backup_parent, fallback_sink.as_ref(), true)?;
+        self.active_preset_override = None;
+        if actions.is_empty() {
+            Ok(
+                "EasyEffects is already configured for per-output presets with Flat fallback."
+                    .into(),
+            )
+        } else {
+            Ok(format!("EasyEffects configured: {}.", actions.join("; ")))
+        }
+    }
+
+    fn activate_preset(&mut self, name: &str) -> Result<()> {
+        easyeffects::reload_preset(name)?;
+        self.active_preset_override = Some(name.to_owned());
+        crate::restore::forget("easyeffects-bypass");
+        Ok(())
+    }
+
+    fn set_preset_autoload(&mut self, preset: &str, sink: &Device) -> Result<String> {
+        let target = Self::autoload_target_for(sink).with_context(|| {
+            format!(
+                "could not determine the output port for {}",
+                sink.description
+            )
+        })?;
+        easyeffects::assign_autoload(&easyeffects::data_dir(), preset, &target)?;
+        // If EasyEffects is currently playing to `sink`, load `preset` right away too.
+        if easyeffects::running()
+            && let Ok(dump) = pipewire::Dump::load()
+            && (dump.easyeffects_output().as_deref() == Some(sink.name.as_str())
+                || dump.default_sink().as_deref() == Some(sink.name.as_str()))
+            && easyeffects::reload_preset(preset).is_ok()
+        {
+            self.active_preset_override = Some(preset.to_owned());
+        }
+        Ok(if target.description.is_empty() {
+            target.route
+        } else if target.route.is_empty() || target.description.contains(&target.route) {
+            target.description
+        } else {
+            format!("{} ({})", target.description, target.route)
+        })
+    }
+
+    fn clear_preset_autoload(&mut self, preset: &str, sink: Option<&Device>) -> Result<usize> {
+        let config = easyeffects::config_dir();
+        let data = easyeffects::data_dir();
+        let removed = easyeffects::clear_autoload(&data, preset, sink)?;
+        if removed > 0
+            && easyeffects::running()
+            && let settings = easyeffects::HostSettings::load(&config, &data)
+            && settings.uses_fallback
+            && settings.fallback_preset.as_deref() == Some(preset_name::FLAT)
+            && settings.flat_preset_ok
+        {
+            let active = self
+                .active_preset_override
+                .clone()
+                .or(settings.last_loaded_preset);
+            if active.as_deref() == Some(preset)
+                && easyeffects::reload_preset(preset_name::FLAT).is_ok()
+            {
+                self.active_preset_override = Some(preset_name::FLAT.to_owned());
+            }
+        }
+        Ok(removed)
+    }
+
+    fn delete_preset(&mut self, name: &str) -> Result<String> {
+        let config = easyeffects::config_dir();
+        let data = easyeffects::data_dir();
+        let settings = easyeffects::HostSettings::load(&config, &data);
+        let was_active = self
+            .active_preset_override
+            .as_deref()
+            .or(settings.last_loaded_preset.as_deref())
+            == Some(name);
+        let kernels = easyeffects::delete_single_preset(&config, &data, name)?;
+        if was_active {
+            self.active_preset_override = None;
+            if easyeffects::running()
+                && settings.flat_preset_ok
+                && easyeffects::reload_preset(preset_name::FLAT).is_ok()
+            {
+                self.active_preset_override = Some(preset_name::FLAT.to_owned());
+            }
+        }
+        if kernels.is_empty() {
+            Ok(format!("Deleted preset {name}."))
+        } else {
+            Ok(format!(
+                "Deleted preset {name} and FIR kernel {}.",
+                kernels.join(", ")
+            ))
+        }
     }
 }

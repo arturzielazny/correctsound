@@ -29,7 +29,7 @@ pub(super) struct DesignSnapshot {
     raw_both: Option<SweepAnalysis>,
 }
 
-/// Completed background 5-method design batch.
+/// Completed background 3-method design batch.
 pub(super) struct CompareBatch {
     pub generation: u64,
     pub options: DesignOptions,
@@ -378,7 +378,7 @@ impl CompareState {
     }
 }
 
-/// The measurement snapshot and tuning options a 5-method batch is designed from.
+/// The measurement snapshot and tuning options a 3-method batch is designed from.
 pub(super) struct DesignInputs {
     snapshot: Arc<DesignSnapshot>,
     options: DesignOptions,
@@ -458,7 +458,7 @@ impl App {
         self.eq_host_running() && !self.compare.designs.is_empty()
     }
 
-    /// True while a 5-method redesign is running in the background.
+    /// True while a 3-method redesign is running in the background.
     #[must_use]
     pub fn designing(&self) -> bool {
         self.design_job.is_some()
@@ -494,7 +494,7 @@ impl App {
         })
     }
 
-    /// Designs all 5 loudness-matched methods immediately on entering `Step::Compare` (in
+    /// Designs all 3 loudness-matched methods immediately on entering `Step::Compare` (in
     /// parallel across threads via `background::map`), placing the cursor on the recommended
     /// `0 ms` method on first entry for a measurement generation.
     pub(super) fn enter_compare(&mut self) {
@@ -528,7 +528,7 @@ impl App {
         }
     }
 
-    /// Starts a coalesced background 5-method redesign after a tuning key (`p/t/h/f/x`), so
+    /// Starts a coalesced background 3-method redesign after a tuning key (`p/t/h/f/x`), so
     /// every keypress returns immediately (< 1 ms).
     pub(super) fn redesign_soon(&mut self) {
         if self.design_job.is_some() {
@@ -543,7 +543,7 @@ impl App {
         }));
     }
 
-    /// Polls a finished background 5-method redesign and starts one follow-up run if options
+    /// Polls a finished background 3-method redesign and starts one follow-up run if options
     /// changed again while it ran.
     pub(super) fn poll_design(&mut self) {
         let Some(job) = &self.design_job else { return };
@@ -665,7 +665,7 @@ impl App {
             // Row inspection (never changes audio or checks a box).
             KeyCode::Up | KeyCode::Char('k' | 'M') => self.move_compare_cursor(-1),
             KeyCode::Down | KeyCode::Char('j' | 'm') => self.move_compare_cursor(1),
-            KeyCode::Char(c @ '0'..='5') => {
+            KeyCode::Char(c @ '0'..='3') => {
                 let row = (c as u8 - b'0') as usize;
                 if row <= self.compare.designs.len() {
                     self.compare.cursor = row;
@@ -700,7 +700,7 @@ impl App {
                     self.compare.filter_scroll += 1;
                 }
             }
-            // Shared target & tuning options (applied across all 5 methods in background).
+            // Shared target & tuning options (applied across all 3 methods in background).
             KeyCode::Char('p') => {
                 self.design_options.target_preset = self.design_options.target_preset.next();
                 self.design_options.tilt_db_per_oct =
@@ -783,7 +783,7 @@ impl App {
                     ));
                 }
             }
-            // Mic verification: `v` verifies highlighted method (~25s); `b` verifies unverified; `B` all 5.
+            // Mic verification: `v` verifies highlighted method (~25s); `b` verifies unverified; `B` all 3.
             KeyCode::Char('v') => {
                 if !self.can_apply() {
                     self.message = Some(format!(
@@ -836,8 +836,10 @@ impl App {
                     ));
                 }
             }
-            // Export all 5 loudness-matched methods to disk (+ EQ host presets if running).
+            // Export all 3 loudness-matched methods to disk (+ EQ host presets if running).
             KeyCode::Char('e') => self.export_all_methods(),
+            // Open the full preset manager (assignments, Flat fallback, deletion).
+            KeyCode::Char('o') => self.open_presets(),
             // Delete the presets earlier sessions left in the EQ host (pressed twice).
             KeyCode::Char('D') => self.ask_delete_presets(),
             // Stop live audition, or roll back installed EQ.
@@ -873,7 +875,7 @@ impl App {
                         .and_then(|i| self.compare.designs.get(i))
                         .map_or("an EQ", |(m, _, _)| m.label());
                     self.message = Some(format!(
-                        "No EQ installed yet — press a to install {target_name}, e to export all 5, or Enter again to quit."
+                        "No EQ installed yet — press a to install {target_name}, e to export all 3, or Enter again to quit."
                     ));
                     return;
                 }
@@ -1278,11 +1280,38 @@ impl App {
             .apply_eq(&primary_design.eq, primary_name, &parent, &sink)
         {
             Ok(applied) => {
+                let persist = !self.simulated();
+                let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+                let target_tag = self.target_preset_tag();
+                self.preset_ledger.record(
+                    primary_name,
+                    crate::preset_meta::PresetRecord {
+                        sink_name: sink.name.clone(),
+                        sink_description: sink.description.clone(),
+                        method: Some(primary_method.label().to_owned()),
+                        target: Some(target_tag.clone()),
+                        created: Some(today.clone()),
+                    },
+                    persist,
+                );
                 self.compare.error = None;
                 let mut extras = Vec::new();
                 for ((method, design), (_, name)) in picks.iter().zip(&names).skip(1) {
                     match self.system.save_named_preset(&design.eq, name) {
-                        Ok(_) => extras.push((*method, name.clone())),
+                        Ok(_) => {
+                            self.preset_ledger.record(
+                                name,
+                                crate::preset_meta::PresetRecord {
+                                    sink_name: sink.name.clone(),
+                                    sink_description: sink.description.clone(),
+                                    method: Some(method.label().to_owned()),
+                                    target: Some(target_tag.clone()),
+                                    created: Some(today.clone()),
+                                },
+                                persist,
+                            );
+                            extras.push((*method, name.clone()));
+                        }
                         Err(e) => {
                             self.compare.error = Some(format!("Saving {name}: {e:#}"));
                             break;
@@ -1308,7 +1337,7 @@ impl App {
 
     /// Reads the number the next install's presets take from the EQ host's presets, with
     /// today's date ([`CompareState::next_preset`]).
-    fn refresh_next_preset(&mut self) {
+    pub(super) fn refresh_next_preset(&mut self) {
         let names = self.system.preset_names();
         let number = preset_name::next_number(names.iter().map(String::as_str));
         self.compare.next_preset = Some((number, chrono::Local::now().date_naive()));
@@ -1361,7 +1390,7 @@ impl App {
 
     /// `D`: lists CorrectSound's presets in the EQ host that nothing uses now, this session's
     /// included, and asks whether to delete them ([`Self::answer_delete_presets`]).
-    fn ask_delete_presets(&mut self) {
+    pub(super) fn ask_delete_presets(&mut self) {
         if self.devices.as_ref().is_none_or(|d| d.eq_host.is_none()) {
             self.message = Some("No EQ program was found to delete presets from.".into());
             return;
@@ -1393,6 +1422,9 @@ impl App {
         }
         match self.system.delete_unused_presets(&agreed) {
             Ok(done) => {
+                let persist = !self.simulated();
+                self.preset_ledger
+                    .remove_many(done.deleted.iter().map(String::as_str), persist);
                 // What the screen says is saved in the EQ host must still be there.
                 if let InstallState::Installed { extras, .. } = &mut self.compare.install {
                     extras.retain(|(_, name)| !done.deleted.contains(name));
@@ -1401,10 +1433,20 @@ impl App {
                     .exported_presets
                     .retain(|name| !done.deleted.contains(name));
                 self.refresh_next_preset();
+                if self.overlay == Some(super::Overlay::Presets) {
+                    self.refresh_presets();
+                }
                 self.compare.error = None;
                 self.message = Some(deleted_presets_message(&done, self.eq_host_name()));
             }
-            Err(e) => self.compare.error = Some(format!("Could not delete the presets: {e:#}")),
+            Err(e) => {
+                let msg = format!("Could not delete the presets: {e:#}");
+                if self.overlay == Some(super::Overlay::Presets) {
+                    self.message = Some(msg);
+                } else {
+                    self.compare.error = Some(msg);
+                }
+            }
         }
     }
 
@@ -1425,7 +1467,7 @@ impl App {
         }
     }
 
-    /// Exports all 5 loudness-matched methods into `<session>/methods/<slug>/`, updates root
+    /// Exports all 3 loudness-matched methods into `<session>/methods/<slug>/`, updates root
     /// canonical files for the primary pick, and saves `CS-Compare-<row>-<Method>-<Target>` presets
     /// in the EQ host if one is running (without changing autoload or active preset).
     fn export_all_methods(&mut self) {
@@ -1483,12 +1525,31 @@ impl App {
         }
 
         if self.can_apply() {
+            let persist = !self.simulated();
+            let sink_info = self.sink().map(|s| (s.name.clone(), s.description.clone()));
+            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+            let target_tag = self.target_preset_tag();
             let mut names = Vec::with_capacity(all.len());
             for (method, design) in &all {
                 let row = self.compare.row_of(*method);
                 let name = preset_name::compare(row, &self.method_preset_tag(*method));
                 match self.system.save_named_preset(&design.eq, &name) {
-                    Ok(_) => names.push(name),
+                    Ok(_) => {
+                        if let Some((ref sink_name, ref sink_description)) = sink_info {
+                            self.preset_ledger.record(
+                                &name,
+                                crate::preset_meta::PresetRecord {
+                                    sink_name: sink_name.clone(),
+                                    sink_description: sink_description.clone(),
+                                    method: Some(method.label().to_owned()),
+                                    target: Some(target_tag.clone()),
+                                    created: Some(today.clone()),
+                                },
+                                persist,
+                            );
+                        }
+                        names.push(name);
+                    }
                     Err(e) => {
                         self.compare.error = Some(format!("Exporting {name}: {e:#}"));
                         return;

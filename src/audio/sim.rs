@@ -183,6 +183,11 @@ pub struct SimState {
     /// or exported, in this session or (put here by a test) an earlier one, and the user's own
     /// (put here by a test).
     pub presets: Vec<String>,
+    /// True once the simulated EQ host has been configured for multi-output tracking with the
+    /// `Flat` pass-through fallback preset.
+    pub host_configured: bool,
+    /// Simulated per-output autoload assignments: `(device_name, device_description, preset_name)`.
+    pub autoloads: Vec<(String, String, String)>,
 }
 
 impl Default for SimState {
@@ -198,6 +203,8 @@ impl Default for SimState {
             streams: 0,
             saved_presets: Vec::new(),
             presets: Vec::new(),
+            host_configured: false,
+            autoloads: Vec::new(),
         }
     }
 }

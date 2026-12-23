@@ -2,8 +2,8 @@
 //! target gain curve `G_ideal(f)` from two-regime measurements (1.05 s bass + FDW direct sound),
 //! excess-phase cancellation masks, and multi-position consistency.
 //!
-//! Both [`super::two_regime`] (parametric shelves + bells) and [`super::fir`] (minimum-phase and
-//! mixed-phase FIR) render this exact same acoustic target.
+//! Both [`super::two_regime`] (parametric shelves + bells) and [`super::fir`] (minimum-phase FIR)
+//! render this exact same acoustic target.
 
 use std::f64::consts::PI;
 
@@ -63,8 +63,9 @@ impl IdealTarget {
         }
         .map(|t| (t * 10.0).round() / 10.0);
 
-        // Compute broad 1/3-oct smoothed responses for boost decisions (never boost narrow dips).
-        let broad: [Vec<f64>; 2] = [0, 1].map(|c| smooth_db_boxcar(&measured[c].db, 1.0 / 3.0));
+        // Compute broad 1/2-oct power-smoothed responses for boost decisions so narrow acoustic
+        // cancellation notches (-25 dB over 1/16 oct) do not pull the broadband envelope down.
+        let broad: [Vec<f64>; 2] = [0, 1].map(|c| smooth_power_boxcar_db(&measured[c].db, 0.5));
         // Non-minimum-phase dip mask from excess-phase analysis across positions.
         let nmp_mask: [Vec<bool>; 2] =
             [0, 1].map(|c| aggregate_non_min_phase(ctx.analyses[c], freqs.len()));
@@ -78,7 +79,9 @@ impl IdealTarget {
             spatial_weights(pos, freqs.len())
         });
 
-        // Raw per-channel target error (measured - target) at high res and broad res.
+        // Raw per-channel target error (measured - target) at high res and broad power res, plus
+        // broad error relative to the un-shelved reference slope (separating room dips from the
+        // user's requested Natural/Warm tonal bass shelf).
         let err_hi: [Vec<f64>; 2] = [0, 1].map(|c| {
             freqs
                 .iter()
@@ -93,13 +96,68 @@ impl IdealTarget {
                 .map(|(&f, &d)| d - targets[c].db_at(f))
                 .collect()
         });
+        let err_broad_flat: [Vec<f64>; 2] = [0, 1].map(|c| {
+            freqs
+                .iter()
+                .zip(&broad[c])
+                .map(|(&f, &d)| d - targets[c].slope_db_at(f))
+                .collect()
+        });
 
-        // Blend above SHARED_TREBLE_LO_HZ toward the shared L+R speaker tonality error.
+        // 1. Build a smooth, purely broadband positive boost envelope (`boost_db >= 0`) so narrow
+        //    notches or NMP flags never punch single-bin brickwall holes into a tonal bass shelf.
+        let mut boost_db = [vec![0.0; freqs.len()], vec![0.0; freqs.len()]];
+        for (i, &f) in freqs.iter().enumerate() {
+            let w_shared = raised_cosine(f, SHARED_TREBLE_LO_HZ, SHARED_TREBLE_HI_HZ);
+            let avg_broad = 0.5 * (err_broad[0][i] + err_broad[1][i]);
+            let avg_broad_flat = 0.5 * (err_broad_flat[0][i] + err_broad_flat[1][i]);
+            for c in 0..2 {
+                let t = &targets[c];
+                if f <= t.low_hz || f > t.high_hz * 1.15 {
+                    continue;
+                }
+                let e_br = err_broad[c][i] * (1.0 - w_shared) + avg_broad * w_shared;
+                if e_br >= 0.0 {
+                    continue;
+                }
+                let e_br_flat = err_broad_flat[c][i] * (1.0 - w_shared) + avg_broad_flat * w_shared;
+                let ramp = ((f - t.low_hz) / (0.5 * t.low_hz.max(20.0))).clamp(0.0, 1.0);
+                // Separate genuine room-dip deficit below the flat slope (which must never be
+                // boosted when non-minimum-phase) from the user's smooth tonal bass shelf.
+                let dip_fill = if nmp_mask[c][i] {
+                    0.0
+                } else {
+                    (-e_br_flat).max(0.0).min(-e_br) * weight[c][i]
+                };
+                let shelf_want =
+                    (-e_br - (-e_br_flat).max(0.0).min(-e_br)).max(0.0) * weight[c][i].max(0.75);
+                let mut b = (dip_fill + shelf_want).min(IDEAL_MAX_BOOST_DB * ramp);
+                if f > t.high_hz {
+                    b *= 1.0 - raised_cosine(f, t.high_hz, t.high_hz * 1.15);
+                }
+                boost_db[c][i] = b.clamp(0.0, IDEAL_MAX_BOOST_DB);
+            }
+        }
+        for c in 0..2 {
+            let sm = smooth_db_boxcar(&smooth_db_boxcar(&boost_db[c], 1.0 / 3.0), 1.0 / 3.0);
+            let low_hz = targets[c].low_hz;
+            for (i, &f) in freqs.iter().enumerate() {
+                if f <= low_hz {
+                    boost_db[c][i] = 0.0;
+                } else {
+                    let ramp = ((f - low_hz) / (0.5 * low_hz.max(20.0))).clamp(0.0, 1.0);
+                    boost_db[c][i] = sm[i].min(IDEAL_MAX_BOOST_DB * ramp);
+                }
+            }
+        }
+
+        // 2. Combine high-resolution modal cuts with the smooth broadband boost envelope via
+        //    `min(boost_db, -e_hi)` so peaks are cut at full 1/48-oct precision without ever
+        //    overshooting target or introducing step cliffs across cancellation troughs.
         let mut gain_db = [vec![0.0; freqs.len()], vec![0.0; freqs.len()]];
         for (i, &f) in freqs.iter().enumerate() {
             let w_shared = raised_cosine(f, SHARED_TREBLE_LO_HZ, SHARED_TREBLE_HI_HZ);
             let avg_hi = 0.5 * (err_hi[0][i] + err_hi[1][i]);
-            let avg_broad = 0.5 * (err_broad[0][i] + err_broad[1][i]);
 
             for c in 0..2 {
                 let t = &targets[c];
@@ -108,23 +166,19 @@ impl IdealTarget {
                     continue;
                 }
                 let e_hi = err_hi[c][i] * (1.0 - w_shared) + avg_hi * w_shared;
-                let e_br = err_broad[c][i] * (1.0 - w_shared) + avg_broad * w_shared;
 
                 let mut g = if f < t.low_hz {
-                    // Below bass limit: cut-only down to speaker roll-off, tapered below 25 Hz.
-                    let cut = -e_hi.max(0.0);
-                    let floor_w = raised_cosine(f, 18.0, CUT_FLOOR_HZ);
-                    cut * floor_w
-                } else if e_hi > 0.0 {
-                    // Cut peaks precisely.
-                    -e_hi
-                } else if e_br < 0.0 && !nmp_mask[c][i] && e_hi > -6.5 {
-                    // Gentle boost only for broad, minimum-phase dips safely above bass roll-off.
-                    let ramp = ((f - t.low_hz) / (0.5 * t.low_hz.max(20.0))).clamp(0.0, 1.0);
-                    (-e_br).min(IDEAL_MAX_BOOST_DB * ramp) * weight[c][i]
+                    // Below bass limit: cut-only down to speaker roll-off.
+                    -e_hi.max(0.0)
                 } else {
-                    0.0
+                    boost_db[c][i].min(-e_hi)
                 };
+
+                // Taper sub-bass cuts smoothly below CUT_FLOOR_HZ (including full-range speakers
+                // where `t.low_hz == 20.0`) so FIR synthesis never sees an infrasonic step.
+                if f < CUT_FLOOR_HZ && g < 0.0 {
+                    g *= raised_cosine(f, 15.0, CUT_FLOOR_HZ);
+                }
 
                 // Smooth high-frequency taper above `t.high_hz`.
                 if f > t.high_hz {
@@ -157,7 +211,7 @@ impl IdealTarget {
     }
 }
 
-fn raised_cosine(x: f64, lo: f64, hi: f64) -> f64 {
+pub(super) fn raised_cosine(x: f64, lo: f64, hi: f64) -> f64 {
     if x <= lo {
         0.0
     } else if x >= hi || hi <= lo {
@@ -166,6 +220,27 @@ fn raised_cosine(x: f64, lo: f64, hi: f64) -> f64 {
         let t = (x - lo) / (hi - lo);
         0.5 - 0.5 * (PI * t).cos()
     }
+}
+
+fn smooth_power_boxcar_db(db: &[f64], width_oct: f64) -> Vec<f64> {
+    let n = db.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let half = ((width_oct * POINTS_PER_OCTAVE) / 2.0).round() as usize;
+    let mut cum = Vec::with_capacity(n + 1);
+    cum.push(0.0);
+    for &v in db {
+        cum.push(cum.last().copied().unwrap_or(0.0) + crate::dsp::db_to_power(v));
+    }
+    (0..n)
+        .map(|i| {
+            let eff_half = half.min(i).min(n - 1 - i);
+            let lo = i - eff_half;
+            let hi = i + eff_half;
+            crate::dsp::power_to_db((cum[hi + 1] - cum[lo]) / (hi - lo + 1) as f64)
+        })
+        .collect()
 }
 
 fn smooth_db_boxcar(db: &[f64], width_oct: f64) -> Vec<f64> {
@@ -181,8 +256,9 @@ fn smooth_db_boxcar(db: &[f64], width_oct: f64) -> Vec<f64> {
     }
     (0..n)
         .map(|i| {
-            let lo = i.saturating_sub(half);
-            let hi = (i + half).min(n - 1);
+            let eff_half = half.min(i).min(n - 1 - i);
+            let lo = i - eff_half;
+            let hi = i + eff_half;
             (cum[hi + 1] - cum[lo]) / (hi - lo + 1) as f64
         })
         .collect()
@@ -265,5 +341,58 @@ mod tests {
         let w = spatial_weights(&[r1, r2], n);
         assert!(w[100] > 0.95, "stable peak weight {}", w[100]);
         assert!(w[400] < 0.25, "unstable comb weight {}", w[400]);
+    }
+
+    #[test]
+    fn narrow_cancellation_notch_does_not_punch_cliff_into_tonal_bass_shelf() {
+        use crate::analysis::Responses;
+        use crate::eq::target::DesignOptions;
+
+        let freqs = grid();
+        // Flat 80 dB speaker above 35 Hz with a deep -22 dB narrow room cancellation notch at 88 Hz.
+        let db: Vec<f64> = freqs
+            .iter()
+            .map(|&f| {
+                let drop = 10.0 * (1.0 + (35.0 / f).powi(8)).log10();
+                let notch = -22.0 * (-((f / 88.0).log2() / 0.04).powi(2)).exp();
+                80.0 - drop + notch
+            })
+            .collect();
+        let r = Response {
+            freqs: freqs.clone(),
+            db,
+        };
+        let resp = Responses {
+            display: r.clone(),
+            fit: r.clone(),
+            two_regime: r,
+            positions: Vec::new(),
+            positions_two_regime: Vec::new(),
+            positions_display: Vec::new(),
+        };
+        let opts = DesignOptions::default(); // Natural (+3 dB bass shelf below 120 Hz)
+        let ideal = IdealTarget::build(&DesignContext {
+            responses: [&resp, &resp],
+            analyses: [&[], &[]],
+            options: &opts,
+        });
+        // Across 65..110 Hz (spanning the -22 dB notch at 88 Hz), the ideal gain must carry the
+        // smooth Natural bass-shelf boost (~+1.5..+3.0 dB) continuously without dropping to 0 dB
+        // or creating any > 0.3 dB single-bin step cliff.
+        for i in 1..freqs.len() {
+            let f = freqs[i];
+            if (65.0..=110.0).contains(&f) {
+                let g = ideal.gain_db[0][i];
+                let step = (g - ideal.gain_db[0][i - 1]).abs();
+                assert!(
+                    g > 1.2 && g <= IDEAL_MAX_BOOST_DB,
+                    "expected smooth Natural bass shelf across 88 Hz notch, got {g:.2} dB at {f:.1} Hz"
+                );
+                assert!(
+                    step < 0.3,
+                    "single-bin cliff {step:.2} dB at {f:.1} Hz inside bass shelf"
+                );
+            }
+        }
     }
 }

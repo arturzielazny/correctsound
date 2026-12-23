@@ -10,18 +10,20 @@ use serde::{Deserialize, Serialize};
 use super::spectrum::{grid, interpolate_log};
 use super::{next_pow2, power_to_db};
 
-/// FFT size for the multi-window FDW bank (`16384 / 48000 ≈ 341 ms`, 2.93 Hz bins).
-const BANK_FFT_LEN: usize = 1 << 14;
+/// FFT size for the multi-window FDW bank (`32768 / 48000 ≈ 682.7 ms`, `1.465 Hz` bins, > 2×
+/// zero-padding for the widest `64 + 256 = 320 ms` window).
+const BANK_FFT_LEN: usize = 1 << 15;
 /// Octave-spaced post-peak window lengths (ms) for fast multi-window FDW evaluation.
 const BANK_POST_MS: [f64; 8] = [2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0];
-/// Index of the 4 ms anechoic-ish window in [`BANK_POST_MS`] (for speaker crossover phase).
-const XOVER_BANK_IDX: usize = 1;
 /// Cycles used for the FDW direct-sound magnitude spectrum above the modal zone.
 const FDW_MAG_CYCLES: f64 = 8.0;
 /// Cycles used for the FDW phase & excess-group-delay analysis.
 const FDW_PHASE_CYCLES: f64 = 6.0;
 /// Excess group delay above this many wave cycles marks a non-minimum-phase cancellation.
 const NON_MIN_PHASE_CYCLES: f64 = 1.5;
+/// Minimum physical excess group delay (ms) required to flag a room/desk reflection cancellation
+/// (~12 cm extra path; sub-0.35 ms high-frequency phase jitter belongs to the tweeter/filter edge).
+const NON_MIN_PHASE_MIN_MS: f64 = 0.35;
 /// Absolute excess group delay (ms) that also marks a non-minimum-phase dip in the bass.
 const NON_MIN_PHASE_MS: f64 = 20.0;
 
@@ -40,9 +42,6 @@ pub struct PhaseAnalysis {
     /// True at frequencies showing a provable non-minimum-phase cancellation (large positive
     /// excess group delay spike), where no EQ boost or inversion should be attempted.
     pub non_min_phase: Vec<bool>,
-    /// Short-window (4 ms) unwrapped excess phase (radians, 0 near 8–12 kHz) capturing the
-    /// speaker's crossover rotation independently of room reflections.
-    pub xover_excess_phase_rad: Vec<f64>,
     /// Fractional sample offset of the direct-sound peak relative to the integer peak index.
     pub peak_subsample: f64,
     /// True when the direct-sound impulse peak has negative polarity.
@@ -62,13 +61,12 @@ impl PhaseAnalysis {
                 excess_phase_rad: vec![0.0; n_grid],
                 excess_gd_ms: vec![0.0; n_grid],
                 non_min_phase: vec![false; n_grid],
-                xover_excess_phase_rad: vec![0.0; n_grid],
                 peak_subsample: 0.0,
                 inverted_polarity: false,
             };
         }
 
-        let peak_subsample = subsample_peak_offset(ir, peak);
+        let peak_subsample = bandlimited_peak_offset(ir, peak);
         let inverted_polarity = ir[peak % ir.len()] < 0.0;
         let pol = if inverted_polarity { -1.0 } else { 1.0 };
 
@@ -110,11 +108,31 @@ impl PhaseAnalysis {
         }
 
         // Compute minimum-phase reference for the FDW 6-cycle magnitude via real cepstrum.
+        // Extrapolate any monotonic woofer high-pass roll-off below 20 Hz (down to 5 Hz) and
+        // tweeter low-pass roll-off above 20 kHz (up to Nyquist) so Bode's gain-phase integral
+        // does not see an artificial flat-shelf kink at the 20 Hz / 20 kHz grid boundaries.
         let mut lin_mag = vec![1e-12; bins];
         let log_mag_grid: Vec<f64> = fdw_mag_6.iter().map(|&m| m.ln()).collect();
+        let half_oct = ((super::spectrum::POINTS_PER_OCTAVE * 0.5).round() as usize)
+            .clamp(1, n_grid.saturating_sub(1));
+        let f_lo = freqs[0];
+        let f_hi = freqs[n_grid - 1];
+        let lo_oct = (freqs[half_oct] / f_lo).log2().max(1e-6);
+        let hi_oct = (f_hi / freqs[n_grid - 1 - half_oct]).log2().max(1e-6);
+        let slope_lo = ((log_mag_grid[half_oct] - log_mag_grid[0]) / lo_oct).clamp(0.0, 8.0);
+        let slope_hi = ((log_mag_grid[n_grid - 1] - log_mag_grid[n_grid - 1 - half_oct]) / hi_oct)
+            .clamp(-16.0, 0.0);
         for (k, slot) in lin_mag.iter_mut().enumerate() {
             let f = k as f64 * bin_hz;
-            *slot = interpolate_log(&freqs, &log_mag_grid, f.max(freqs[0])).exp();
+            let ln_m = if f < f_lo {
+                let f_clamped = f.max(5.0);
+                (log_mag_grid[0] + slope_lo * (f_clamped / f_lo).log2()).max(-27.6)
+            } else if f > f_hi {
+                (log_mag_grid[n_grid - 1] + slope_hi * (f / f_hi).log2()).max(-27.6)
+            } else {
+                interpolate_log(&freqs, &log_mag_grid, f)
+            };
+            *slot = ln_m.exp();
         }
         let phi_min_lin = min_phase_rad(&lin_mag);
         let lin_freqs: Vec<f64> = (0..bins).map(|k| k as f64 * bin_hz).collect();
@@ -136,48 +154,10 @@ impl PhaseAnalysis {
             .zip(&excess_gd_ms)
             .map(|(&f, &gd)| {
                 let cycles = gd * f / 1000.0;
-                cycles > NON_MIN_PHASE_CYCLES || (f < 250.0 && gd > NON_MIN_PHASE_MS)
+                (gd >= NON_MIN_PHASE_MIN_MS && cycles > NON_MIN_PHASE_CYCLES)
+                    || (f < 250.0 && gd > NON_MIN_PHASE_MS)
             })
             .collect();
-
-        // Speaker crossover excess phase from the 4 ms anechoic-ish window (`bank[XOVER_BANK_IDX]`).
-        let xover_spec = &bank[XOVER_BANK_IDX];
-        let xover_mag: Vec<f64> = xover_spec.iter().map(|c| c.norm().max(1e-12)).collect();
-        let xover_min_phi = min_phase_rad(&xover_mag);
-        let xover_ex_lin: Vec<f64> = xover_spec
-            .iter()
-            .zip(&xover_min_phi)
-            .map(|(c, &pm)| wrap_pi(c.arg() - pm))
-            .collect();
-        let xover_ex_grid_wrapped: Vec<f64> = freqs
-            .iter()
-            .map(|&f| {
-                let k = (f / bin_hz).clamp(1.0, (bins - 2) as f64);
-                let i = k.floor() as usize;
-                let t = k - i as f64;
-                // Interpolate unit phasors so phase wraps cleanly across ±π.
-                let z0 = Complex::from_polar(1.0, xover_ex_lin[i]);
-                let z1 = Complex::from_polar(1.0, xover_ex_lin[i + 1]);
-                (z0 * (1.0 - t) + z1 * t).arg()
-            })
-            .collect();
-        // Unwrap downwards from 20 kHz, then normalise to 0 rad over 8–12 kHz (where the
-        // tweeter is flat & clean) so low-frequency comb dips cannot poison the reference.
-        let mut xover_unwrapped = unwrap_phase_downwards(&xover_ex_grid_wrapped);
-        let ref_vals: Vec<f64> = freqs
-            .iter()
-            .zip(&xover_unwrapped)
-            .filter(|&(&f, _)| (8_000.0..=12_000.0).contains(&f))
-            .map(|(_, &p)| p)
-            .collect();
-        if !ref_vals.is_empty() {
-            let mut sorted = ref_vals;
-            sorted.sort_by(f64::total_cmp);
-            let med = sorted[sorted.len() / 2];
-            for p in &mut xover_unwrapped {
-                *p -= med;
-            }
-        }
 
         Self {
             fdw_power,
@@ -185,7 +165,6 @@ impl PhaseAnalysis {
             excess_phase_rad: excess_wrapped,
             excess_gd_ms,
             non_min_phase,
-            xover_excess_phase_rad: xover_unwrapped,
             peak_subsample,
             inverted_polarity,
         }
@@ -310,21 +289,91 @@ fn fill_aligned_window(
     }
 }
 
-/// Parabolic interpolation of the impulse peak offset in samples (`[-0.5, 0.5]`).
-fn subsample_peak_offset(ir: &[f64], peak: usize) -> f64 {
+/// Sub-sample offset (`[-0.5, 0.5]` samples) of the bandlimited impulse peak around `peak` via
+/// golden-section maximization of a 16-tap Kaiser-windowed (`β = 8`) Whittaker-Shannon `sinc`
+/// interpolator.
+///
+/// Unlike a 3-point `abs()` parabola (which flips the negative first `sinc` sidelobe and errs by
+/// up to `0.22` samples = `33°` at `20 kHz`), windowed-sinc interpolation recovers fractional
+/// arrival times of bandlimited sweeps and timing chirps to `< 0.001` samples.
+#[must_use]
+pub fn bandlimited_peak_offset(ir: &[f64], peak: usize) -> f64 {
+    const HALF_TAPS: isize = 24;
+    const KAISER_BETA: f64 = 5.5;
     let n = ir.len();
-    if n < 3 {
+    if n < (2 * HALF_TAPS as usize + 1) {
         return 0.0;
     }
-    let y0 = ir[(peak + n - 1) % n].abs();
-    let y1 = ir[peak % n].abs();
-    let y2 = ir[(peak + 1) % n].abs();
-    let denom = y0 - 2.0 * y1 + y2;
-    if denom.abs() < 1e-30 {
-        0.0
-    } else {
-        (0.5 * (y0 - y2) / denom).clamp(-0.5, 0.5)
+    let pol = if ir[peak % n] < 0.0 { -1.0 } else { 1.0 };
+    if ir[peak % n].abs() < 1e-30 {
+        return 0.0;
     }
+    let n_isize = n as isize;
+    let mut local = [0.0_f64; (2 * HALF_TAPS + 1) as usize];
+    for (idx, m) in (-HALF_TAPS..=HALF_TAPS).enumerate() {
+        let src = (peak as isize + m).rem_euclid(n_isize) as usize;
+        local[idx] = ir[src] * pol;
+    }
+    let inv_i0_beta = 1.0 / bessel_i0(KAISER_BETA);
+    let eval = |delta: f64| -> f64 {
+        let mut sum = 0.0;
+        for (idx, m) in (-HALF_TAPS..=HALF_TAPS).enumerate() {
+            let x = delta - m as f64;
+            if x.abs() < 1e-12 {
+                sum += local[idx];
+                continue;
+            }
+            let r = x / (HALF_TAPS as f64 + 0.5);
+            if r.abs() >= 1.0 {
+                continue;
+            }
+            let pix = PI * x;
+            let sinc = pix.sin() / pix;
+            let win = bessel_i0(KAISER_BETA * (1.0 - r * r).sqrt()) * inv_i0_beta;
+            sum += local[idx] * sinc * win;
+        }
+        sum
+    };
+
+    // Golden-section search on [-0.5, 0.5] (28 steps -> interval < 1e-6 samples).
+    let phi = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let (mut a, mut b) = (-0.5_f64, 0.5_f64);
+    let mut c = b - phi * (b - a);
+    let mut d = a + phi * (b - a);
+    let mut fc = eval(c);
+    let mut fd = eval(d);
+    for _ in 0..28 {
+        if fc >= fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - phi * (b - a);
+            fc = eval(c);
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + phi * (b - a);
+            fd = eval(d);
+        }
+    }
+    (0.5 * (a + b)).clamp(-0.5, 0.5)
+}
+
+/// Zeroth-order modified Bessel function of the first kind `I₀(x)` (series accurate to `< 1e-15`).
+fn bessel_i0(x: f64) -> f64 {
+    let half_x = 0.5 * x;
+    let t = half_x * half_x;
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    for k in 1..=20 {
+        term *= t / f64::from(k * k);
+        sum += term;
+        if term < sum * 1e-16 {
+            break;
+        }
+    }
+    sum
 }
 
 /// Wraps an angle in radians into `[-π, π]` in O(1), returning `0.0` for non-finite inputs.
@@ -346,19 +395,6 @@ fn unwrap_phase(wrapped: &[f64]) -> Vec<f64> {
             acc += wrap_pi(p - wrapped[i - 1]);
         }
         out.push(acc);
-    }
-    out
-}
-
-fn unwrap_phase_downwards(wrapped: &[f64]) -> Vec<f64> {
-    let n = wrapped.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let mut out = vec![0.0; n];
-    out[n - 1] = wrapped[n - 1];
-    for i in (0..n - 1).rev() {
-        out[i] = out[i + 1] + wrap_pi(wrapped[i] - wrapped[i + 1]);
     }
     out
 }
@@ -527,6 +563,70 @@ mod tests {
                     (diff - PI).abs() < 0.05,
                     "{f:.1} Hz: expected ~180° polarity difference, got {:.1}°",
                     diff.to_degrees()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deconvolved_sweep_through_rolled_off_min_phase_speaker_has_no_false_cancellations() {
+        let rate = f64::from(SAMPLE_RATE);
+        let sweep = crate::dsp::sweep::Sweep::new(crate::dsp::sweep::SweepParams::default());
+        let mut sig: Vec<f64> = vec![0.0; 12_000];
+        sig.extend(sweep.samples_f32().iter().map(|&s| f64::from(s)));
+        sig.resize(sig.len() + 24_000, 0.0);
+        // Purely minimum-phase 4th-order woofer roll-off at 55 Hz + 4th-order tweeter roll-off at 13 kHz.
+        let hp = Biquad::high_pass(rate, 55.0, std::f64::consts::FRAC_1_SQRT_2);
+        let lp = Biquad::low_pass(rate, 13_000.0, std::f64::consts::FRAC_1_SQRT_2);
+        for f in [hp, hp, lp, lp] {
+            f.process(&mut sig);
+        }
+        let rec: Vec<f32> = sig.into_iter().map(|v| v as f32).collect();
+        let ir = sweep.deconvolve(&rec);
+        let peak = ir
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .map_or(0, |(i, _)| i);
+        let pa = PhaseAnalysis::analyze(&ir, peak, rate);
+        let freqs = grid();
+        for (&f, &nmp) in freqs.iter().zip(&pa.non_min_phase) {
+            assert!(
+                !nmp,
+                "false non_min_phase flag at {f:.1} Hz on purely minimum-phase speaker"
+            );
+        }
+    }
+
+    #[test]
+    fn bandlimited_peak_offset_recovers_true_fractional_sinc_arrival() {
+        let n = 256usize;
+        let base = 100usize;
+        for &true_offset in &[-0.43, -0.27, -0.11, 0.0, 0.14, 0.31, 0.46] {
+            for &sign in &[1.0_f64, -1.0_f64] {
+                // 0.917 * Nyquist (22 kHz at 48 kHz = the actual sweep passband) must be
+                // reconstructed to sub-thousandth-sample (< 1e-3) precision.
+                let bw = 22_000.0 / 24_000.0;
+                let ir: Vec<f64> = (0..n)
+                    .map(|i| {
+                        let x = (i as f64 - (base as f64 + true_offset)) * bw;
+                        let s = if x.abs() < 1e-12 {
+                            1.0
+                        } else {
+                            (PI * x).sin() / (PI * x)
+                        };
+                        sign * s
+                    })
+                    .collect();
+                let peak = ir
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+                    .map_or(base, |(i, _)| i);
+                let got = (peak as f64 + bandlimited_peak_offset(&ir, peak)) - base as f64;
+                assert!(
+                    (got - true_offset).abs() < 1e-3,
+                    "sign={sign} expected {true_offset:.4}, got {got:.4}"
                 );
             }
         }

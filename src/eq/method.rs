@@ -11,7 +11,7 @@ use std::str::FromStr;
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
 
-use super::fit::{Design, TIGHT_LIMITS, design_with_limits, design_with_positions};
+use super::fit::{Design, design_with_positions};
 use super::target::DesignOptions;
 use crate::analysis::Responses;
 use crate::dsp::sweep::SweepAnalysis;
@@ -19,42 +19,31 @@ use crate::dsp::sweep::SweepAnalysis;
 /// Algorithm used to turn room measurements into an EQ correction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum CorrectionMethod {
-    /// Original parametric EQ fitter: 500 ms window, peaking bells, Q ≤ 10, cuts to −12 dB.
+    /// Conservative peaking-bell parametric EQ: 500 ms window, Q ≤ 10, cuts to −12 dB, up to 16
+    /// bands chosen by paired cross-validation.
     #[default]
     Classic,
-    /// Improved peaking-bell PEQ: paired cross-validation, cuts to −24 dB, bass cut Q ≤ 20,
-    /// merge-gain guard, and up to 20 automatic bands.
-    TightPeq,
     /// Two-regime parametric EQ: 1.05 s bass + FDW direct sound, excess-phase cancellation
     /// mask, shared L+R treble shelf/bells, joint LM fit, and optional bass all-pass alignment.
+    #[serde(alias = "TightPeq")]
     TwoRegimePeq,
     /// Minimum-phase 16,384-tap FIR built from the two-regime ideal target (~0 ms latency,
     /// zero pre-ringing, 2.9 Hz bass resolution for active modal damping).
+    #[serde(alias = "MixedPhaseFir")]
     MinPhaseFir,
-    /// Mixed-phase 16,384-tap FIR: same magnitude as [`Self::MinPhaseFir`] plus speaker
-    /// crossover linearisation and coherence-weighted 45–260 Hz L/R phase alignment (~43 ms).
-    MixedPhaseFir,
 }
 
 impl CorrectionMethod {
     /// All selectable correction methods, in cycle order.
-    pub const ALL: &'static [Self] = &[
-        Self::Classic,
-        Self::TightPeq,
-        Self::TwoRegimePeq,
-        Self::MinPhaseFir,
-        Self::MixedPhaseFir,
-    ];
+    pub const ALL: &'static [Self] = &[Self::Classic, Self::TwoRegimePeq, Self::MinPhaseFir];
 
     /// Short display name shown in the UI and reports.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Classic => "Gentle PEQ",
-            Self::TightPeq => "Tight PEQ",
             Self::TwoRegimePeq => "Two-Regime PEQ",
             Self::MinPhaseFir => "Min-phase FIR",
-            Self::MixedPhaseFir => "Mixed-phase FIR",
         }
     }
 
@@ -63,10 +52,8 @@ impl CorrectionMethod {
     pub const fn slug(self) -> &'static str {
         match self {
             Self::Classic => "gentle-peq",
-            Self::TightPeq => "tight-peq",
             Self::TwoRegimePeq => "two-regime",
             Self::MinPhaseFir => "min-fir",
-            Self::MixedPhaseFir => "mixed-fir",
         }
     }
 
@@ -84,10 +71,8 @@ impl CorrectionMethod {
     pub const fn preset_tag(self) -> &'static str {
         match self {
             Self::Classic => "GentlePEQ",
-            Self::TightPeq => "TightPEQ",
             Self::TwoRegimePeq => "TwoRegimePEQ",
             Self::MinPhaseFir => "MinPhaseFIR",
-            Self::MixedPhaseFir => "MixedPhaseFIR",
         }
     }
 
@@ -96,17 +81,11 @@ impl CorrectionMethod {
     pub const fn summary(self) -> &'static str {
         match self {
             Self::Classic => "Mild peaking-bell PEQ (Q ≤ 10, cuts to −12 dB, up to 16 bands).",
-            Self::TightPeq => {
-                "Deep peaking-bell PEQ with paired CV (Q ≤ 20, cuts to −24 dB, up to 20 bands)."
-            }
             Self::TwoRegimePeq => {
                 "1.05 s bass + FDW direct sound, shared treble shelf, min-phase dip mask & bass all-pass."
             }
             Self::MinPhaseFir => {
                 "16,384-tap minimum-phase FIR (0 ms latency, zero pre-ringing, modal damping)."
-            }
-            Self::MixedPhaseFir => {
-                "16,384-tap mixed-phase FIR (+ crossover & 45–260 Hz L/R phase alignment, ~43 ms)."
             }
         }
     }
@@ -114,7 +93,7 @@ impl CorrectionMethod {
     /// True when this method produces a FIR convolution kernel rather than parametric bands.
     #[must_use]
     pub const fn is_fir(self) -> bool {
-        matches!(self, Self::MinPhaseFir | Self::MixedPhaseFir)
+        matches!(self, Self::MinPhaseFir)
     }
 
     /// Next method in [`Self::ALL`], wrapping around.
@@ -178,15 +157,8 @@ pub fn design_with_context(ctx: &DesignContext<'_>) -> Design {
             [&ctx.responses[0].positions, &ctx.responses[1].positions],
             ctx.options,
         ),
-        CorrectionMethod::TightPeq => design_with_limits(
-            [&ctx.responses[0].fit, &ctx.responses[1].fit],
-            [&ctx.responses[0].positions, &ctx.responses[1].positions],
-            ctx.options,
-            TIGHT_LIMITS,
-        ),
         CorrectionMethod::TwoRegimePeq => super::two_regime::design(ctx),
         CorrectionMethod::MinPhaseFir => super::fir::design_min_phase(ctx),
-        CorrectionMethod::MixedPhaseFir => super::fir::design_mixed_phase(ctx),
     }
 }
 
@@ -223,5 +195,18 @@ mod tests {
             assert_eq!(m.next().prev(), m);
             assert_eq!(m.prev().next(), m);
         }
+    }
+
+    #[test]
+    fn dropped_methods_deserialize_cleanly_from_saved_sessions() {
+        #[derive(Deserialize)]
+        struct Wrap {
+            method: CorrectionMethod,
+        }
+        let tight: Wrap = toml::from_str("method = \"TightPeq\"").expect("TightPeq alias");
+        assert_eq!(tight.method, CorrectionMethod::TwoRegimePeq);
+        let mixed: Wrap =
+            toml::from_str("method = \"MixedPhaseFir\"").expect("MixedPhaseFir alias");
+        assert_eq!(mixed.method, CorrectionMethod::MinPhaseFir);
     }
 }

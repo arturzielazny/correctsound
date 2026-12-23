@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::target::{DesignOptions, Target};
+use super::target::{DesignOptions, REFERENCE_BAND, Target};
 use super::{EqSet, Filter, response_db};
 use crate::dsp::SAMPLE_RATE;
 use crate::dsp::spectrum::{POINTS_PER_OCTAVE, Response};
@@ -56,52 +56,71 @@ pub const OUTSIDE_WEIGHT: f64 = 0.25;
 /// Greedy seeding stops when the remaining error is within this, dB.
 pub const DONE_DB: f64 = 1.0;
 
-/// Precomputed `cos(ω)` and `cos(2ω)` for fast biquad magnitude evaluation.
+/// Precomputed half-angle trigonometric tables (`2 sin²(ω/2)`, `sin ω`, `2 sin²ω`) for fast,
+/// cancellation-free biquad magnitude evaluation down to sub-bass frequencies and high Q.
 struct Grid {
-    cos1: Vec<f64>,
-    cos2: Vec<f64>,
+    sh2: Vec<f64>,
+    s1: Vec<f64>,
+    s1_2: Vec<f64>,
 }
 
 impl Grid {
     fn new(freqs: &[f64]) -> Self {
         let rate = f64::from(SAMPLE_RATE);
-        let w: Vec<f64> = freqs
-            .iter()
-            .map(|f| std::f64::consts::TAU * f / rate)
-            .collect();
-        Self {
-            cos1: w.iter().map(|w| w.cos()).collect(),
-            cos2: w.iter().map(|w| (2.0 * w).cos()).collect(),
+        let mut sh2 = Vec::with_capacity(freqs.len());
+        let mut s1 = Vec::with_capacity(freqs.len());
+        let mut s1_2 = Vec::with_capacity(freqs.len());
+        for &f in freqs {
+            let w = std::f64::consts::TAU * f / rate;
+            let sh = (0.5 * w).sin();
+            let s = w.sin();
+            sh2.push(2.0 * sh * sh);
+            s1.push(s);
+            s1_2.push(2.0 * s * s);
         }
+        Self { sh2, s1, s1_2 }
     }
 
-    /// RBJ peaking magnitude in dB on every grid point.
+    /// RBJ peaking magnitude in dB on every grid point, evaluated without `1 − 2 cos ω + 1`
+    /// sub-bass mantissa cancellation.
     fn curve(&self, f: &Filter, out: &mut [f64]) {
         let rate = f64::from(SAMPLE_RATE);
         let a = 10f64.powf(f.gain / 40.0);
         let w0 = std::f64::consts::TAU * f.freq / rate;
         let alpha = w0.sin() / (2.0 * f.q);
-        let c = w0.cos();
-        let (b0, b1, b2) = (1.0 + alpha * a, -2.0 * c, 1.0 - alpha * a);
-        let (a0, a1, a2) = (1.0 + alpha / a, -2.0 * c, 1.0 - alpha / a);
-        let (b0, b1, b2, a1, a2) = (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0);
-        let (nb0, nb1, nb2) = (
-            b0 * b0 + b1 * b1 + b2 * b2,
-            2.0 * (b0 * b1 + b1 * b2),
-            2.0 * b0 * b2,
-        );
-        let (na0, na1, na2) = (1.0 + a1 * a1 + a2 * a2, 2.0 * (a1 + a1 * a2), 2.0 * a2);
-        for ((o, &c1), &c2) in out.iter_mut().zip(&self.cos1).zip(&self.cos2) {
-            let num = nb0 + nb1 * c1 + nb2 * c2;
-            let den = na0 + na1 * c1 + na2 * c2;
+        let sh0 = (0.5 * w0).sin();
+        let one_minus_c = 2.0 * sh0 * sh0;
+        let c = 1.0 - one_minus_c;
+        let a0 = 1.0 + alpha / a;
+        let inv_a0 = 1.0 / a0;
+        // Compute `b0 + b1 + b2 = 2*(1 - cos w0) / a0` directly from `sin²(w0/2)` so DC
+        // cancellation is eliminated in the coefficients too.
+        let b_sum = (2.0 * one_minus_c) * inv_a0;
+        let b1 = (-2.0 * c) * inv_a0;
+        let b2 = (1.0 - alpha * a) * inv_a0;
+        let b1_2b2 = (2.0 * (one_minus_c - alpha * a)) * inv_a0;
+        let two_b2 = 2.0 * b2;
+
+        let a_sum = (2.0 * one_minus_c) * inv_a0;
+        let a1 = b1;
+        let a2 = (1.0 - alpha / a) * inv_a0;
+        let a1_2a2 = (2.0 * (one_minus_c - alpha / a)) * inv_a0;
+        let two_a2 = 2.0 * a2;
+
+        for (((o, &sh2), &s1), &s1_2) in out.iter_mut().zip(&self.sh2).zip(&self.s1).zip(&self.s1_2)
+        {
+            let num_re = b_sum - b1 * sh2 - b2 * s1_2;
+            let num_im = -s1 * (b1_2b2 - two_b2 * sh2);
+            let den_re = a_sum - a1 * sh2 - a2 * s1_2;
+            let den_im = -s1 * (a1_2a2 - two_a2 * sh2);
+            let num = num_re * num_re + num_im * num_im;
+            let den = den_re * den_re + den_im * den_im;
             *o = 10.0 * (num / den).max(1e-30).log10();
         }
     }
 }
 
-/// Fitter parameter bounds and selection rules: [`CLASSIC_LIMITS`] keeps the original
-/// behaviour bit-for-bit, while [`TIGHT_LIMITS`] raises the bass cut caps and fixes the
-/// cross-validation standard-error pairing.
+/// Fitter parameter bounds and selection rules.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FitLimits {
     /// Deepest cut a single filter may make, dB (negative).
@@ -118,21 +137,12 @@ pub struct FitLimits {
     pub guard_merge_gain: bool,
 }
 
-/// Original CorrectSound limits (used by [`super::CorrectionMethod::Classic`]).
+/// Gentle PEQ limits (used by [`super::CorrectionMethod::Classic`]), including paired
+/// cross-validation and merge-gain clipping protection.
 pub const CLASSIC_LIMITS: FitLimits = FitLimits {
     gain_min: GAIN_MIN,
     q_max_low: Q_MAX_LOW,
     auto_max_filters: AUTO_MAX_FILTERS,
-    paired_cv: false,
-    guard_merge_gain: false,
-};
-
-/// Tightened PEQ limits: deeper cuts (−24 dB), sharper cut-only bass Q (≤ 20), paired CV,
-/// merge-gain guard, and up to 20 automatic bands.
-pub const TIGHT_LIMITS: FitLimits = FitLimits {
-    gain_min: -24.0,
-    q_max_low: 20.0,
-    auto_max_filters: 20,
     paired_cv: true,
     guard_merge_gain: true,
 };
@@ -336,6 +346,7 @@ pub fn fit_auto_with_limits(
     limits: FitLimits,
 ) -> (Vec<Filter>, AutoChoice) {
     let p = problem_with(measured, target, limits);
+    let ref_mid = measured.mean_between(REFERENCE_BAND.0, REFERENCE_BAND.1);
     // The fit itself and every cross-validation fold are independent: all at once.
     let folds = if positions.len() >= 2 {
         positions.len()
@@ -353,9 +364,17 @@ pub fn fit_auto_with_limits(
                 .filter(|(i, _)| *i != held)
                 .map(|(_, r)| r)
                 .collect();
-            let training = power_mean(&others);
+            let raw_training = power_mean(&others);
+            // Align each fold's training average and held-out position to `measured`'s 300–3000 Hz
+            // reference level so inverse-square distance level offsets across left/right mic
+            // positions never trick CV into fitting or scoring broadband volume shifts.
+            let training = raw_training
+                .shifted(ref_mid - raw_training.mean_between(REFERENCE_BAND.0, REFERENCE_BAND.1));
+            let held_pos = positions[held].shifted(
+                ref_mid - positions[held].mean_between(REFERENCE_BAND.0, REFERENCE_BAND.1),
+            );
             let fold_fits = fit_all(&problem_with(&training, target, limits));
-            let test = problem_with(&positions[held], target, limits);
+            let test = problem_with(&held_pos, target, limits);
             Work::Errors(
                 fold_fits
                     .iter()
@@ -588,6 +607,10 @@ fn seed_one(
     loop {
         let (lo, hi, centre) = largest_region(p, residual, skipped)?;
         let peak = residual[centre];
+        if peak.abs() < DONE_DB {
+            skipped[lo..=hi].iter_mut().for_each(|s| *s = true);
+            continue;
+        }
         // Width from the unclamped residual: clamping would make deep, narrow dips look wide.
         let raw_centre = (lo..=hi)
             .max_by(|&a, &b| raw[a].abs().total_cmp(&raw[b].abs()))
@@ -602,13 +625,25 @@ fn seed_one(
             r += 1;
         }
         let q = q_for_bandwidth((r - l + 1) as f64 / POINTS_PER_OCTAVE);
-        // Too small to matter, or a narrow dip (a cancellation EQ cannot fill).
-        if peak.abs() < DONE_DB || (peak < 0.0 && q > BOOST_Q_MAX) {
-            skipped[lo..=hi].iter_mut().for_each(|s| *s = true);
+        if peak < 0.0 && q > BOOST_Q_MAX {
+            // Mask only the narrow cancellation notch (±1 FWHM around its centre) rather than
+            // the whole contiguous negative band, so a broad bass-shelf or lower-mid dip beside
+            // it can still be seeded.
+            let span = (r - l + 1).max(1);
+            let mask_lo = raw_centre.saturating_sub(span).max(lo);
+            let mask_hi = (raw_centre + span).min(hi);
+            skipped[mask_lo..=mask_hi]
+                .iter_mut()
+                .for_each(|s| *s = true);
             continue;
         }
         let mut filter = Filter::peaking(p.freqs[centre], -peak, q);
         constrain_with(&mut filter, p.target, p.limits);
+        if filter.gain.abs() < MIN_ABS_GAIN {
+            // Boosts disallowed (e.g. twice the bass limit exceeds the high limit).
+            skipped[lo..=hi].iter_mut().for_each(|s| *s = true);
+            continue;
+        }
         return Some(filter);
     }
 }
@@ -645,14 +680,14 @@ fn largest_region(
     let mut best: Option<(f64, usize, usize, usize)> = None;
     let mut i = 0;
     while i < n {
-        if !p.in_range[i] {
+        if !p.in_range[i] || skipped[i] {
             i += 1;
             continue;
         }
         let positive = residual[i] > 0.0;
         let start = i;
         let (mut area, mut centre) = (0.0, i);
-        while i < n && p.in_range[i] && (residual[i] > 0.0) == positive {
+        while i < n && p.in_range[i] && !skipped[i] && (residual[i] > 0.0) == positive {
             area += residual[i].abs();
             if residual[i].abs() > residual[centre].abs() {
                 centre = i;
@@ -660,9 +695,6 @@ fn largest_region(
             i += 1;
         }
         let end = i - 1;
-        if skipped[centre] {
-            continue;
-        }
         let weighted = if positive { PEAK_WEIGHT * area } else { area };
         if best.is_none_or(|b| weighted > b.0) {
             best = Some((weighted, start, end, centre));
@@ -984,28 +1016,93 @@ mod tests {
     }
 
     #[test]
-    fn tight_limits_cut_sharp_deep_mode_with_one_filter() {
+    fn narrow_notch_inside_bass_shelf_does_not_block_broad_boost() {
         let freqs: Vec<f64> = grid().into_iter().filter(|&f| f <= 20_000.0).collect();
-        let mode = crate::dsp::biquad::Biquad::peaking(f64::from(SAMPLE_RATE), 98.0, 18.0, 18.0);
+        // Flat above 45 Hz with a single narrow -14 dB room cancellation notch at 95 Hz.
         let db: Vec<f64> = freqs
             .iter()
-            .map(|&f| 80.0 + mode.magnitude_db(f64::from(SAMPLE_RATE), f))
+            .map(|&f| {
+                let drop = 10.0 * (1.0 + (45.0 / f).powi(8)).log10();
+                let notch = -14.0 * (-((f / 95.0).log2() / 0.05).powi(2)).exp();
+                80.0 - drop + notch
+            })
             .collect();
         let m = Response { freqs, db };
-        let target = Target::for_response(
-            &m,
-            &DesignOptions {
-                target_preset: crate::eq::target::TargetPreset::Studio,
-                tilt_db_per_oct: 0.0,
-                ..DesignOptions::default()
-            },
-        );
-        let tight = fit_with_limits(&m, &target, 1, TIGHT_LIMITS);
-        assert_eq!(tight.len(), 1);
+        // Natural preset requests a +3 dB smooth bass shelf below 120 Hz.
+        let target = Target::for_response(&m, &DesignOptions::default());
+        let fitted = fit(&m, &target, 8);
         assert!(
-            tight[0].gain < -15.0 && tight[0].q > 12.0,
-            "expected deep sharp cut, got {:?}",
-            tight[0]
+            fitted.iter().any(|f| f.gain > 1.0 && f.q <= BOOST_Q_MAX),
+            "expected a broad boost for the Natural bass shelf despite the 95 Hz notch, got {fitted:?}"
+        );
+    }
+
+    #[test]
+    fn disallowed_boost_band_does_not_starve_peak_cuts() {
+        let freqs: Vec<f64> = grid().into_iter().filter(|&f| f <= 20_000.0).collect();
+        let db: Vec<f64> = freqs
+            .iter()
+            .map(|&f| {
+                let dip = -4.0 * (-((f / 200.0).log2() / 0.35).powi(2)).exp();
+                let peak = 5.0 * (-((f / 260.0).log2() / 0.08).powi(2)).exp();
+                80.0 + dip + peak
+            })
+            .collect();
+        let m = Response { freqs, db };
+        // low_hz = 160 -> boost_lo = 320 > high_hz = 300, so boosts are disallowed, but the
+        // 260 Hz peak must still receive a cut rather than spinning on zero-gain boost seeds.
+        let target = Target {
+            reference_db: 80.0,
+            tilt_db_per_oct: 0.0,
+            low_hz: 160.0,
+            high_hz: 300.0,
+            ..Target::default()
+        };
+        let fitted = fit(&m, &target, 4);
+        assert!(
+            fitted.iter().any(|f| f.gain < -2.0),
+            "expected peak cut at 260 Hz when boosts are disallowed, got {fitted:?}"
+        );
+    }
+
+    #[test]
+    fn cv_normalises_per_position_broadband_distance_level_offsets() {
+        let base = measured();
+        let target = Target::for_response(&base, &DesignOptions::default());
+        // Three seats sharing the exact same room resonances, but ±3 dB apart in broadband SPL
+        // from sitting closer/farther from one speaker.
+        let pos_equal = vec![base.clone(), base.clone(), base.clone()];
+        let (_, choice_equal) = fit_auto(&base, &target, &pos_equal);
+
+        let pos_offset = vec![base.clone(), base.shifted(3.0), base.shifted(-3.0)];
+        let (_, choice_offset) = fit_auto(&base, &target, &pos_offset);
+
+        assert_eq!(
+            choice_offset.limit, choice_equal.limit,
+            "broadband seat-distance SPL offsets must not distort CV filter count: offset={choice_offset:?} vs equal={choice_equal:?}"
+        );
+    }
+
+    #[test]
+    fn grid_curve_matches_biquad_to_machine_precision_at_deep_sub_bass_high_q() {
+        let freqs = grid();
+        let g = Grid::new(&freqs);
+        let flt = Filter::peaking(22.5, -18.0, 20.0);
+        let mut got = vec![0.0; freqs.len()];
+        g.curve(&flt, &mut got);
+        let bq = flt.biquad();
+        let rate = f64::from(SAMPLE_RATE);
+        for (&f, &val) in freqs.iter().zip(&got) {
+            let exp = bq.magnitude_db(rate, f);
+            assert!(
+                (val - exp).abs() < 1e-9,
+                "{f:.2} Hz: Grid::curve={val:.12} vs Biquad={exp:.12}"
+            );
+        }
+        assert!(
+            (flt.db_at(22.5) + 18.0).abs() < 1e-9,
+            "sub-bass high-Q centre gain lost precision: {:.12}",
+            flt.db_at(22.5)
         );
     }
 }

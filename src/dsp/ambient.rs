@@ -11,7 +11,8 @@
 //!
 //! where `level` is what the level step's meter reads for its noise (dB SPL),
 //! `speaker(octave)` is how much louder the speakers are in that octave than in the meter's
-//! band, and `noise(octave)` the background noise in the octave (dB SPL). So the quietest
+//! band, and `noise(octave)` the background noise in the octave (dB SPL, with the same
+//! full-scale-sine = 0 dBFS reference as the level meter). So the quietest
 //! level that still gives every octave a good margin can be worked out before measuring,
 //! from a few seconds of listening to the room.
 
@@ -40,8 +41,9 @@ const MIN_BLOCKS: usize = 3;
 /// [`super::sweep::MIN_OCTAVE_SNR_DB`] (20 dB); at 30 dB the background adds at most a few
 /// tenths of a dB of error, and dips 10 dB deep still get 20.
 pub const MARGIN_GOAL_DB: f64 = 30.0;
-/// The constant in the margin rule (see the module documentation), dB.
-pub const MODEL_OFFSET_DB: f64 = 6.0;
+/// The constant in the margin rule (see the module documentation), dB (6 dB relative to raw
+/// mean-square dBFS, i.e. 9 dB in sine-referenced dBFS / true dB SPL).
+pub const MODEL_OFFSET_DB: f64 = 9.0;
 /// What the speakers are assumed to lose against the meter's band before they have been
 /// measured, dB: small speakers roll off in the lowest octave, and every speaker dips here
 /// and there.
@@ -53,7 +55,8 @@ const SPEAKER_ALLOWANCE_DB: f64 = 3.0;
 pub const MIN_LEVEL_SPL: f64 = 60.0;
 pub const MAX_LEVEL_SPL: f64 = 80.0;
 
-/// Background noise per octave in dB, as mean-square levels in dBFS or, scaled, dB SPL.
+/// Background noise per octave in dB, in sine-referenced dBFS (full-scale sine = 0 dBFS,
+/// matching [`super::level::rms_dbfs`] and [`super::level::SplScale`]) or, scaled, dB SPL.
 pub type OctaveLevels = [f64; OCTAVES.len()];
 
 /// Listens to the room and keeps the steady background level per octave.
@@ -123,10 +126,11 @@ impl AmbientMeter {
         self.fft
             .process(&mut buf, &mut out)
             .expect("buffer sizes match the plan");
-        // A sine of amplitude A (mean square A²/2) peaks at |X|² = (A·Σw/2)²; for noise,
-        // each bin's |X|² is spread by Σw², so the mean square of a band is
-        // Σ 2|X|² / (N·Σw²) over its bins.
-        let norm = 2.0 / (BLOCK as f64 * self.window.iter().map(|w| w * w).sum::<f64>());
+        // A sine of amplitude A (mean square A²/2, sine-referenced level A² -> 0 dBFS at A=1)
+        // peaks at |X|² = (A·Σw/2)²; for noise, each bin's |X|² is spread by Σw², so the
+        // sine-referenced band power (2 × mean square, matching rms_dbfs) is
+        // Σ 4|X|² / (N·Σw²) over its bins.
+        let norm = 4.0 / (BLOCK as f64 * self.window.iter().map(|w| w * w).sum::<f64>());
         let bin_hz = f64::from(SAMPLE_RATE) / BLOCK as f64;
         let mut levels = [0.0; OCTAVES.len()];
         for (level, &c) in levels.iter_mut().zip(&OCTAVES) {
@@ -259,8 +263,8 @@ mod tests {
         }
         meter.push(&samples);
         let levels = meter.steady_dbfs().expect("3 s heard");
-        // 0.01 amplitude: mean square 5e-5, −43 dBFS.
-        assert!((levels[5] + 43.0).abs() < 0.5, "{levels:?}");
+        // 0.01 amplitude sine: −40 dBFS (matching rms_dbfs where 1.0 amplitude sine = 0 dBFS).
+        assert!((levels[5] + 40.0).abs() < 0.5, "{levels:?}");
         assert!(levels[2] < -100.0 && levels[8] < -100.0, "{levels:?}");
     }
 
@@ -271,8 +275,8 @@ mod tests {
         assert_eq!(quiet.level_spl, MIN_LEVEL_SPL);
         assert!(!quiet.too_noisy);
         let rumble =
-            Suggestion::for_noise(&[50.0, 42.0, 30.0, 25.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0]);
-        // 30 − 6 + 6 + 42 = 72, set by the 63 Hz octave; 31.5 Hz does not count.
+            Suggestion::for_noise(&[53.0, 45.0, 33.0, 28.0, 23.0, 23.0, 23.0, 23.0, 23.0, 23.0]);
+        // 30 − 9 + 6 + 45 = 72, set by the 63 Hz octave; 31.5 Hz does not count.
         assert_eq!(rumble.level_spl, 72.0);
         assert_eq!(rumble.limited_by_hz, 63.0);
         let loud =

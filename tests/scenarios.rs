@@ -261,3 +261,161 @@ fn the_true_room_explains_the_simulated_measurement() {
         }
     }
 }
+
+#[test]
+fn preset_manager_works_without_a_mic_or_calibration_and_tracks_installed_eq() {
+    let hdmi = "alsa_output.dell.hdmi4".to_owned();
+    let headphones = "alsa_output.laptop.headphones".to_owned();
+    let state = SimState {
+        mic_plugged: false,
+        other_outputs: vec![
+            (hdmi.clone(), "Dell HDMI".to_owned()),
+            (headphones.clone(), "Laptop Headphones".to_owned()),
+        ],
+        default_output: Some("easyeffects_sink".to_owned()),
+        presets: vec![
+            "CoSo-010-02122026-MixedPhaseFIR-Natural".to_owned(),
+            "Music".to_owned(),
+        ],
+        ..SimState::default()
+    };
+    let mut app = app_with(SimConfig::default(), state);
+    assert!(app.mic().is_none());
+
+    // Open the preset manager immediately from Setup (`p`) with no mic plugged in.
+    press(&mut app, KeyCode::Char('p'));
+    assert_eq!(app.overlay, Some(Overlay::Presets));
+    assert!(!app.presets.catalog.status.ready);
+    assert!(
+        render(&app, 150, 44).contains("EasyEffects virtual sink"),
+        "must flag virtual sink as OS default"
+    );
+
+    // `f` configures multi-output tracking, creates/enables the Flat fallback, and fixes the
+    // OS default output away from `easyeffects_sink`.
+    press(&mut app, KeyCode::Char('f'));
+    assert!(
+        app.presets.catalog.status.ready,
+        "{:?}",
+        app.presets.catalog.status
+    );
+    assert_eq!(app.presets.catalog.presets[0].name, "Flat");
+    assert!(app.presets.catalog.presets[0].is_fallback);
+
+    // Flat cannot be deleted while it is the active fallback.
+    press(&mut app, KeyCode::Home);
+    press(&mut app, KeyCode::Char('x'));
+    assert!(app.presets.confirm_delete.is_none());
+    assert!(
+        app.message
+            .as_deref()
+            .is_some_and(|m| m.contains("Flat") && m.contains("cannot be deleted"))
+    );
+
+    // Move to CoSo-010, inspect its decoded origin, assign it to Dell HDMI (`a`), load it
+    // (`Enter`), then unassign (`u`).
+    press(&mut app, KeyCode::Down);
+    assert_eq!(
+        app.presets.selected().map(|p| p.name.as_str()),
+        Some("CoSo-010-02122026-MixedPhaseFIR-Natural")
+    );
+    let detail_screen = render(&app, 150, 44);
+    assert!(
+        detail_screen.contains("Mixed-phase FIR · Natural")
+            && detail_screen.contains("install #10"),
+        "{detail_screen}"
+    );
+    press(&mut app, KeyCode::Char('a'));
+    assert_eq!(app.presets.selected().expect("selected").autoloads.len(), 1);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.presets.selected().expect("selected").active);
+    press(&mut app, KeyCode::Char('u'));
+    assert!(
+        app.presets
+            .selected()
+            .expect("selected")
+            .autoloads
+            .is_empty()
+    );
+
+    // Delete `Music` individually (`x`, cancel with `Esc`, then `x` + `y`).
+    press(&mut app, KeyCode::End);
+    assert_eq!(
+        app.presets.selected().map(|p| p.name.as_str()),
+        Some("Music")
+    );
+    press(&mut app, KeyCode::Char('x'));
+    assert_eq!(app.presets.confirm_delete.as_deref(), Some("Music"));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.presets.confirm_delete.is_none());
+    assert!(
+        app.presets
+            .catalog
+            .presets
+            .iter()
+            .any(|p| p.name == "Music")
+    );
+    press(&mut app, KeyCode::Char('x'));
+    press(&mut app, KeyCode::Char('y'));
+    assert!(
+        !app.presets
+            .catalog
+            .presets
+            .iter()
+            .any(|p| p.name == "Music")
+    );
+
+    // Renders cleanly at small, normal, and ultrawide terminal sizes.
+    for (cols, rows) in [(80, 24), (150, 44), (320, 62)] {
+        let screen = render(&app, cols, rows);
+        assert!(
+            screen.contains("Presets in EasyEffects"),
+            "{cols}×{rows}:\n{screen}"
+        );
+    }
+
+    press(&mut app, KeyCode::Esc);
+    assert!(app.overlay.is_none());
+
+    // Standalone `presets_only` mode (`correctsound presets`) opens directly on Presets and
+    // quits on `Esc`.
+    let mut standalone = App::new(Options {
+        simulate: true,
+        presets_only: true,
+        ..Options::default()
+    });
+    assert_eq!(standalone.overlay, Some(Overlay::Presets));
+    assert!(render(&standalone, 120, 36).contains("PRESETS"));
+    press(&mut standalone, KeyCode::Esc);
+    assert!(standalone.quit);
+
+    // Full measurement + install (`a`) automatically configures Flat fallback and records
+    // which speaker the preset was measured for.
+    let mut measured = app_with(SimConfig::default(), SimState::default());
+    to_measure_step(&mut measured);
+    measure_positions(&mut measured, 1);
+    press(&mut measured, KeyCode::Enter);
+    assert_eq!(measured.step, Step::Compare);
+    press(&mut measured, KeyCode::Char('1'));
+    press(&mut measured, KeyCode::Char('a'));
+    let installed_name = measured
+        .compare
+        .applied()
+        .expect("installed")
+        .preset_name
+        .clone();
+    press(&mut measured, KeyCode::Char('o'));
+    assert_eq!(measured.overlay, Some(Overlay::Presets));
+    assert!(measured.presets.catalog.status.ready);
+    assert_eq!(
+        measured.presets.selected().map(|p| p.name.as_str()),
+        Some(installed_name.as_str())
+    );
+    // Even after unassigning autoload, the preset remembers it was measured for Simulated speakers.
+    press(&mut measured, KeyCode::Char('u'));
+    let screen = render(&measured, 150, 44);
+    assert!(
+        screen.contains("Measured for: Simulated speakers"),
+        "{screen}"
+    );
+}

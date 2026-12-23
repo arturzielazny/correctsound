@@ -59,14 +59,14 @@ fn simple_lines() -> Vec<Line<'static>> {
            away, and averaging keeps what is common to all of them.",
         ),
         p(
-            "4 Compare: designs all five loudness-matched room-correction methods side by side \
+            "4 Compare: designs all three loudness-matched room-correction methods side by side \
            against a target curve (Studio, Natural or Warm), showing each method's frequency \
            response, equalizer curve and individual filters. Move through them with ↑/↓, tweak \
            the target (p), tilt (t/T), high limit (h) or filter count (f/F), listen live (l, \
-           loudness-matched including Raw), verify one method (v) or all five (b) through the EQ \
-           program with the mic, then install your pick(s) (Space + a) or export all five to \
+           loudness-matched including Raw), verify one method (v) or all three (b) through the EQ \
+           program with the mic, then install your pick(s) (Space + a) or export all three to \
            disk (e). You can roll the EQ program back to how it was at any time (u). Installed \
-           presets are named like CS-07-261202-04-MinPhaseFIR-Natural (install, date, row, \
+           presets are named like CS-07-261202-03-MinPhaseFIR-Natural (install, date, row, \
            method, target), so the EQ program lists them in this screen's order; the status \
            line shows the names before you install. Listening, verifying and exporting leave \
            presets there too; D lists every one of CorrectSound's that nothing uses, and y \

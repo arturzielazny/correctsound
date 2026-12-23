@@ -40,15 +40,18 @@ its calibration file (type the serial number once; the file is downloaded and sa
 and the output, and on later runs it is one Enter. On the
 way, `p` opens live placement for room treatment, `r` your room seen from above, `w` the bass
 decay, `c` curiosities about your room, `i` how it works. `Esc` goes back, `q` quits, and
-everything the app changes is put back when it exits. On the compare step you compare five
-correction methods (Gentle PEQ, Tight PEQ, Two-Regime PEQ, Min-phase FIR and Mixed-phase FIR),
-switch target presets (`p`), listen live (`l`), verify with the sweeps played through
-EasyEffects (`v` or `b` for all five), install one or more presets (`a`), and keep them or roll
-EasyEffects back to how it was (`u`).
+everything the app changes is put back when it exits. On the compare step you compare three
+zero-latency correction methods (Gentle PEQ, Two-Regime PEQ and Min-phase FIR), switch target
+presets (`p`), listen live (`l`), verify with the sweeps played through EasyEffects (`v` or `b`
+for all three), install one or more presets (`a`), and keep them or roll EasyEffects back to how
+it was (`u`).
 
-Other commands: `correctsound sessions` lists saved measurements, `correctsound review [N]`
-opens one again, `correctsound fit SESSION_DIR` redoes its EQ, `correctsound devices` shows what
-setup sees. `correctsound --help` has the rest.
+Other commands: `correctsound presets` opens the preset manager directly (also on `p` from setup
+and `o` on compare: sets up per-output presets with a `Flat` pass-through fallback, shows what
+each preset is for, assigns outputs and deletes presets without needing a measurement first),
+`correctsound sessions` lists saved measurements, `correctsound review [N]` opens one again,
+`correctsound fit SESSION_DIR` redoes its EQ, `correctsound devices` shows what setup sees.
+`correctsound --help` has the rest.
 
 ## Questions and feedback
 

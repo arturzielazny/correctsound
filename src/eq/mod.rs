@@ -258,7 +258,9 @@ impl FirKernel {
         if ir.is_empty() || self.sample_rate == 0 {
             return vec![0.0; freqs.len()];
         }
-        let n = next_pow2(ir.len().max(1 << 14));
+        // Zero-pad 4× (to at least 65,536 points, 0.73 Hz bins at 48 kHz) so narrow Q ≤ 20 bass
+        // notches sitting between 2.93 Hz taps are evaluated on the true continuous DTFT.
+        let n = next_pow2((ir.len() * 4).max(1 << 16));
         let mut planner = RealFftPlanner::<f64>::new();
         let fft = planner.plan_fft_forward(n);
         let mut buf = vec![0.0; n];

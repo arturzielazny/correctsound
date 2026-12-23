@@ -126,10 +126,18 @@ pub fn smooth_power(power: &[f64], bin_hz: f64, smoothing: Smoothing) -> Respons
                 0.0
             }
     };
+    // Keep fractional-octave windows symmetrically inside the flat 0.90·Nyquist passband
+    // (21.6 kHz at 48 kHz) so bins above the 22 kHz sweep end never pull 19–20 kHz down.
+    let passband_top_hz = (power.len().saturating_sub(1) as f64) * bin_hz * 0.90;
     let db = freqs
         .iter()
         .map(|&f| {
-            let half = smoothing.width_octaves(f) / 2.0;
+            let max_sym_half = if f > 0.0 && passband_top_hz > f {
+                (passband_top_hz / f).log2()
+            } else {
+                0.0
+            };
+            let half = (smoothing.width_octaves(f) / 2.0).min(max_sym_half);
             let a = f * 2f64.powf(-half) / bin_hz;
             let b = f * 2f64.powf(half) / bin_hz;
             let p = if b - a >= 2.0 {

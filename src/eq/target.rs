@@ -268,6 +268,29 @@ impl Target {
         self.slope_db_at(freq) + self.bass_shelf_at(freq)
     }
 
+    /// Passband target level with any positive low-end lift (`bass_shelf` + negative-tilt gain
+    /// above `reference_db`) tapered smoothly to zero across `[0.80·low_hz .. 1.35·low_hz]` when
+    /// the speaker rolls off in the bass, so sub-bass room modes below `low_hz` are cut down to
+    /// the speaker's actual enclosure roll-off rather than a shelf-boosted target the woofer
+    /// cannot reach.
+    fn effective_passband_db_at(&self, freq: f64, has_rolloff: bool) -> f64 {
+        let pass = self.passband_db_at(freq);
+        if !has_rolloff || pass <= self.reference_db {
+            return pass;
+        }
+        let lo = self.low_hz * 0.80;
+        let hi = self.low_hz * 1.35;
+        let w = if freq <= lo {
+            0.0
+        } else if freq >= hi || hi <= lo {
+            1.0
+        } else {
+            let t = (freq - lo) / (hi - lo);
+            0.5 - 0.5 * (std::f64::consts::PI * t).cos()
+        };
+        self.reference_db + (pass - self.reference_db) * w
+    }
+
     /// Natural speaker high-pass attenuation (dB, ≥ 0) at `freq`, smooth (`C∞`) across `low_hz`.
     fn rolloff_drop_db(&self, freq: f64) -> f64 {
         if self.rolloff_fc_hz <= 0.0 || self.rolloff_order <= 0.0 {
@@ -281,8 +304,9 @@ impl Target {
     /// Target level in dB at `freq`: smoothly rolls off below the speaker's natural bass knee.
     #[must_use]
     pub fn db_at(&self, freq: f64) -> f64 {
-        if self.rolloff_fc_hz > 0.0 && self.rolloff_order > 0.0 {
-            return self.passband_db_at(freq) - self.rolloff_drop_db(freq);
+        let has_rolloff = self.rolloff_fc_hz > 0.0 && self.rolloff_order > 0.0;
+        if has_rolloff {
+            return self.effective_passband_db_at(freq, true) - self.rolloff_drop_db(freq);
         }
         // Fallback for legacy deserialised targets that only stored `roll_off` points.
         if !self.roll_off.is_empty() && freq < self.low_hz {
@@ -356,21 +380,20 @@ const ROLLOFF_SLOPE_MAX: f64 = 24.0;
 /// Fallback slope when the measurement has too few points below `low_hz` to estimate one.
 const ROLLOFF_SLOPE_DEFAULT: f64 = 18.0;
 
-/// Fits a smooth Butterworth high-pass roll-off `(fc_hz, order, sampled_points)` with its
-/// −3 dB corner at `target.low_hz`, rolling off monotonically at the speaker's measured
-/// enclosure slope (12–24 dB/oct) without being pulled upward by sub-bass room modes.
+/// Fits a smooth Butterworth high-pass roll-off `(fc_hz, order, sampled_points)` matching the
+/// speaker's physical `−6 dB` bass limit at `target.low_hz` and rolling off monotonically at its
+/// measured enclosure slope (12–24 dB/oct) without being pulled upward by sub-bass room modes or
+/// bleeding artificial attenuation into the upper-bass passband.
 fn fit_smooth_rolloff(
     fit: &Response,
     smooth_1oct: &[f64],
     target: &Target,
 ) -> (f64, f64, Vec<(f64, f64)>) {
-    // At `low_hz` the speaker sits ~ROLLOFF_DB below flat `reference_db`, which is
-    // `delta_knee` below the un-shelved tilted slope `slope_db_at(low_hz)`. Anchoring the
-    // Butterworth curve to `delta_knee` (independent of `bass_shelf_db`) places `fc` right at
-    // the speaker's true enclosure corner while keeping `Natural − Studio` equal to the pure
-    // smooth bass shelf at every frequency.
-    let delta_knee =
-        (target.slope_db_at(target.low_hz) - (target.reference_db - ROLLOFF_DB)).max(ROLLOFF_DB);
+    // `rolloff()` locates `low_hz` where the speaker sits `ROLLOFF_DB` (6 dB) below flat
+    // `reference_db`. Anchoring the Butterworth attenuation to `ROLLOFF_DB` at `low_hz` keeps
+    // `(fc, order)` equal to the speaker's true physical enclosure roll-off (invariant to both
+    // `TargetPreset` and `tilt_db_per_oct`) so upper-bass passband punch is preserved.
+    let knee_spl = target.reference_db - ROLLOFF_DB;
     // Use the 70th-percentile slope (lower 30th-percentile response envelope) below `low_hz` so
     // a booming sub-bass room mode (like a +13 dB mode at 45 Hz) cannot drag the target upward.
     let mut slopes: Vec<f64> = fit
@@ -380,7 +403,7 @@ fn fit_smooth_rolloff(
         .filter(|&(&f, _)| f >= GRID_LOW_HZ && f <= target.low_hz * 0.80)
         .filter_map(|(&f, &d)| {
             let oct = (target.low_hz / f).log2();
-            let extra_drop = (target.slope_db_at(f) - d) - delta_knee;
+            let extra_drop = knee_spl - d;
             (oct > 0.2).then(|| extra_drop / oct)
         })
         .collect();
@@ -392,7 +415,7 @@ fn fit_smooth_rolloff(
         slopes[idx].clamp(ROLLOFF_SLOPE_MIN, ROLLOFF_SLOPE_MAX)
     };
     let order = slope / 6.0;
-    let ratio_at_knee = (crate::dsp::db_to_power(delta_knee) - 1.0).max(1.0);
+    let ratio_at_knee = (crate::dsp::db_to_power(ROLLOFF_DB) - 1.0).max(1.0);
     let fc = target.low_hz * ratio_at_knee.powf(1.0 / (2.0 * order));
 
     let pts: Vec<(f64, f64)> = fit
@@ -402,7 +425,7 @@ fn fit_smooth_rolloff(
         .filter(|&f| f >= GRID_LOW_HZ && f <= target.low_hz)
         .map(|f| {
             let drop = 10.0 * (1.0 + (fc / f.max(1.0)).powf(2.0 * order)).log10();
-            (f, target.passband_db_at(f) - drop)
+            (f, target.effective_passband_db_at(f, true) - drop)
         })
         .collect();
     (fc, order, pts)

@@ -452,7 +452,7 @@ fn all_correction_methods_work_with_multiple_mic_positions_in_living_room() {
             );
         }
         match method {
-            CorrectionMethod::Classic | CorrectionMethod::TightPeq => {
+            CorrectionMethod::Classic => {
                 assert!(d.channels[0].auto.is_some());
                 assert!(!d.eq.is_fir());
             }
@@ -464,16 +464,12 @@ fn all_correction_methods_work_with_multiple_mic_positions_in_living_room() {
                 assert!(d.eq.is_fir());
                 assert!(d.eq.latency_ms() < 1.0);
             }
-            CorrectionMethod::MixedPhaseFir => {
-                assert!(d.eq.is_fir());
-                assert!(d.eq.latency_ms() > 40.0);
-            }
         }
     }
 }
 
 #[test]
-fn acoustic_timing_ref_measures_and_aligns_off_center_speakers() {
+fn acoustic_timing_ref_measures_off_center_speakers_and_reports_timing() {
     use correctsound::audio::TimingPrefix;
     use correctsound::dsp::sweep::{TimingRef, lr_delay_samples};
     use correctsound::eq::{CorrectionMethod, DesignContext, design_with_context};
@@ -522,7 +518,7 @@ fn acoustic_timing_ref_measures_and_aligns_off_center_speakers() {
         responses(&a[1], &cal, scale, sweep.params().peak_dbfs),
     ];
     let opts = DesignOptions {
-        method: CorrectionMethod::MixedPhaseFir,
+        method: CorrectionMethod::MinPhaseFir,
         ..DesignOptions::default()
     };
     let design = design_with_context(&DesignContext {
@@ -551,13 +547,14 @@ fn acoustic_timing_ref_measures_and_aligns_off_center_speakers() {
         "unexpected timing line: {timing_line}"
     );
 
-    // Apply MixedPhaseFir and re-measure with the timing chirp: arrival offset should drop to ~0.
+    // Apply zero-latency MinPhaseFir and re-measure with the timing chirp: zero-delay convolution
+    // preserves the physical 30-sample arrival offset cleanly without adding look-ahead delay.
     state.lock().expect("lock").eq = Some(design.eq.clone());
     let ver_l = run(Channel::Left, Route::ThroughEq);
     let ver_r = run(Channel::Right, Route::ThroughEq);
     let ver_dt = lr_delay_samples(&ver_l, &ver_r).expect("verified timing ref detected");
     assert!(
-        ver_dt.abs() < 1.5,
-        "MixedPhaseFir should time-align off-center speakers to ~0 samples, got {ver_dt:.2}"
+        (ver_dt - 30.0).abs() < 1.5,
+        "zero-latency MinPhaseFir should preserve physical L/R offset (~30 samples), got {ver_dt:.2}"
     );
 }

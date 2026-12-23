@@ -10,6 +10,7 @@ mod level;
 mod measure;
 mod placement;
 pub mod plot;
+mod presets;
 pub mod raster;
 mod room;
 mod setup;
@@ -37,17 +38,17 @@ pub fn draw(frame: &mut Frame<'_>, app: &App, gfx: &mut Graphics) {
     ])
     .areas(frame.area());
     draw_header(frame, header, app);
+    // `D`'s question takes the step's place until the next key (even over an overlay).
+    if let Some(found) = &app.compare.delete_confirm {
+        frame.render_widget(ratatui::widgets::Clear, body);
+        compare::delete_presets(frame, body, app, found);
+        draw_footer(frame, footer, app);
+        return;
+    }
     // An open overlay covers the whole body: the step under it is not drawn (its charts
     // would be worked out and sent for nothing).
     if let Some(overlay) = app.overlay {
         draw_overlay(frame, body, app, overlay, gfx);
-        draw_footer(frame, footer, app);
-        return;
-    }
-    // `D`'s question takes the step's place until the next key.
-    if let Some(found) = &app.compare.delete_confirm {
-        frame.render_widget(ratatui::widgets::Clear, body);
-        compare::delete_presets(frame, body, app, found);
         draw_footer(frame, footer, app);
         return;
     }
@@ -77,6 +78,11 @@ fn draw_overlay(
         Overlay::Room => {
             frame.render_widget(ratatui::widgets::Clear, area);
             room::draw(frame, area, app, gfx);
+            return;
+        }
+        Overlay::Presets => {
+            frame.render_widget(ratatui::widgets::Clear, area);
+            presets::draw(frame, area, app);
             return;
         }
         Overlay::Info { technical } => (
@@ -126,6 +132,12 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         spans.push(Span::styled(
             " SIMULATED ",
             Style::default().bold().fg(Color::Black).bg(Color::Magenta),
+        ));
+    }
+    if app.options.presets_only {
+        spans.push(Span::styled(
+            " PRESETS ",
+            Style::default().bold().fg(Color::Black).bg(Color::Green),
         ));
     }
     if app.reviewing() {
@@ -200,13 +212,26 @@ fn hints(app: &App) -> String {
     if app.overlay == Some(Overlay::Room) {
         return room_hints(app);
     }
+    if app.overlay == Some(Overlay::Presets) {
+        if app.presets.confirm_delete.is_some() {
+            return "x or y delete preset   any other key keep it".to_owned();
+        }
+        let close = if app.options.presets_only {
+            "Esc/q quit"
+        } else {
+            "Esc close"
+        };
+        return format!(
+            "↑/↓ preset   Tab output   Enter load   a assign   u unassign   f configure Flat/routing   x delete   D clean unused   r refresh   {close}"
+        );
+    }
     if let Some(overlay) = app.overlay {
         return match overlay {
             Overlay::Info { technical: false } => "↑/↓ scroll   m technical details   Esc close",
             Overlay::Info { technical: true } => "↑/↓ scroll   m plain version   Esc close",
             Overlay::Curiosities => "↑/↓ scroll   i how it works   Esc close",
             Overlay::Decay => "Tab channel   i how it works   Esc close",
-            Overlay::Room => "",
+            Overlay::Room | Overlay::Presets => "",
         }
         .to_owned();
     }
@@ -235,9 +260,9 @@ fn hints(app: &App) -> String {
 fn step_hints(app: &App) -> &'static str {
     match app.step {
         Step::Setup if app.calibration_by_serial() => {
-            "↑/↓ output   0–9 mic serial   Tab mic orientation   r refresh   Enter continue   q quit"
+            "↑/↓ output   0–9 mic serial   Tab mic orientation   p presets   r refresh   Enter continue   q quit"
         }
-        Step::Setup => "↑/↓ output   r refresh   Enter continue   q quit",
+        Step::Setup => "↑/↓ output   p presets   r refresh   Enter continue   q quit",
         Step::Level if app.level.phase == LevelPhase::Listening => {
             "Enter play the noise at the suggested level   Esc back"
         }
@@ -258,13 +283,13 @@ fn step_hints(app: &App) -> &'static str {
             "s stop   ↑/↓ inspect   Tab ch/L+R   d view"
         }
         Step::Compare if app.can_apply() && app.compare.audition_applied.is_some() => {
-            "↑/↓ row   l switch/stop   u stop   a install   v verify   b all 5   d view   Tab ch/L+R   p/t/h/f tune   Enter/q done"
+            "↑/↓ row   l switch/stop   u stop   a install   v verify   b all 3   d view   Tab ch/L+R   p/t/h/f tune   Enter/q done"
         }
         Step::Compare if app.can_apply() && app.compare.applied().is_some() => {
-            "↑/↓ row   Space pick   l listen   v verify   b all 5   a install   u roll back   e export   D delete presets   d view   Tab ch/L+R   p/t/h/f tune   Enter/q keep"
+            "↑/↓ row   Space pick   l listen   v verify   b all 3   a install   u roll back   e export   o presets   D clean   d view   Tab ch/L+R   p/t/h/f tune   Enter/q keep"
         }
         Step::Compare if app.can_apply() => {
-            "↑/↓ row   Space pick   l listen   v verify   b all 5   a install   e export   D delete presets   d view   Tab ch/L+R   p/t/h/f tune   Enter/q done"
+            "↑/↓ row   Space pick   l listen   v verify   b all 3   a install   e export   o presets   D clean   d view   Tab ch/L+R   p/t/h/f tune   Enter/q done"
         }
         Step::Compare => {
             "↑/↓ row   Space pick   e export all   d view   Tab ch/L+R   p/t/h/f tune   x defaults   Enter/q done"

@@ -103,17 +103,28 @@ impl Sweep {
         let bin_hz = rate / n as f64;
         let max_pow = xs.iter().map(Complex::norm_sqr).fold(0.0, f64::max);
         let lo = self.params.start_hz * 1.2;
-        let hi = self.params.end_hz.min(rate / 2.0) / 1.05;
+        let hi = (self.params.end_hz * 0.985).min(rate * 0.48);
         let last = xs.len() - 1;
+        let hi_bin = ((hi / bin_hz).round() as usize).clamp(1, last.saturating_sub(1));
+        let hi_pow = xs[hi_bin].norm_sqr().max(max_pow * 1e-6);
+        let in_band_eps = hi_pow * 1e-5;
         for (k, (yk, xk)) in ys.iter_mut().zip(&xs).enumerate() {
             if k == 0 || k == last {
                 *yk = Complex::new(0.0, 0.0);
                 continue;
             }
             let f = k as f64 * bin_hz;
-            // 0 inside the band, 1 one third-octave outside it.
-            let out = (((lo / f).log2().max((f / hi).log2())) * 3.0).clamp(0.0, 1.0);
-            let eps = max_pow * (1e-7 + out * 1.0);
+            // Smooth C¹ quadratic regularisation outside [lo..hi], scaled to each band edge's
+            // own sweep power (an exponential sweep is ~33 dB quieter at 21 kHz than at 12 Hz).
+            let eps = if f < lo {
+                let out = ((lo / f).log2() * 3.0).clamp(0.0, 1.0);
+                in_band_eps + max_pow * (out * out)
+            } else if f > hi {
+                let out = ((f / hi).log2() * 6.0).clamp(0.0, 1.0);
+                in_band_eps + hi_pow * (out * out * 16.0)
+            } else {
+                in_band_eps
+            };
             *yk = *yk * xk.conj() / (xk.norm_sqr() + eps);
         }
         let mut ir = ifft.make_output_vec();
@@ -262,7 +273,9 @@ impl TimingRef {
             return None;
         }
 
-        let chirp_sub = if best_idx > 0 && best_idx + 1 < ir.len() {
+        let chirp_sub = if best_idx >= 24 && best_idx + 24 < ir.len() {
+            super::phase::bandlimited_peak_offset(&ir, best_idx)
+        } else if best_idx > 0 && best_idx + 1 < ir.len() {
             let (ym, y0, yp) = (ir[best_idx - 1], ir[best_idx], ir[best_idx + 1]);
             let denom = ym - 2.0 * y0 + yp;
             if denom.abs() > 1e-18 {

@@ -16,6 +16,7 @@ pub mod files;
 pub mod insights;
 pub mod paths;
 pub mod platform;
+pub mod preset_meta;
 pub mod restore;
 pub mod session;
 pub mod ui;
