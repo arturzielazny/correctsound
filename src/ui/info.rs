@@ -66,7 +66,7 @@ fn simple_lines() -> Vec<Line<'static>> {
            loudness-matched including Raw), verify one method (v) or all three (b) through the EQ \
            program with the mic, then install your pick(s) (Space + a) or export all three to \
            disk (e). You can roll the EQ program back to how it was at any time (u). Installed \
-           presets are named like CS-07-261202-03-MinPhaseFIR-Natural (install, date, row, \
+           presets are named like CS-07-261202-03-HighResFIR-Natural (install, date, row, \
            method, target), so the EQ program lists them in this screen's order; the status \
            line shows the names before you install. Listening, verifying and exporting leave \
            presets there too; D lists every one of CorrectSound's that nothing uses, and y \

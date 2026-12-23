@@ -12,49 +12,66 @@ permissions:
 
 jobs:
   build:
-    name: ${{ matrix.target }}
+    name: ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
         include:
           # The oldest supported Ubuntu, so the binaries run on any distribution with its
           # C library (glibc 2.35) or newer.
-          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: macos-latest, target: x86_64-apple-darwin }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - name: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            targets: x86_64-unknown-linux-gnu
+            list: x86_64-unknown-linux-gnu
+          - name: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+            targets: aarch64-unknown-linux-gnu
+            list: aarch64-unknown-linux-gnu
+          # Build both macOS architectures on one runner so releases do not compete for two
+          # concurrent macOS VMs under runner capacity limits.
+          - name: apple-darwin
+            os: macos-latest
+            targets: aarch64-apple-darwin, x86_64-apple-darwin
+            list: aarch64-apple-darwin x86_64-apple-darwin
+          - name: x86_64-pc-windows-msvc
+            os: windows-latest
+            targets: x86_64-pc-windows-msvc
+            list: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
-      - name: Build
-        run: cargo build --profile dist --locked --features window --target ${{ matrix.target }}
-      - name: Package
+          targets: ${{ matrix.targets }}
+      - name: Build and package
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          name=correctsound-${{ matrix.target }}
-          mkdir "$name"
-          cp "target/${{ matrix.target }}/dist/correctsound" README.md LICENSE "$name/"
-          tar -czf "$name.tar.gz" "$name"
-          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
-      - name: Package
+          for target in ${{ matrix.list }}; do
+            cargo build --profile dist --locked --features window --target "$target"
+            name="correctsound-$target"
+            mkdir "$name"
+            cp "target/$target/dist/correctsound" README.md LICENSE "$name/"
+            tar -czf "$name.tar.gz" "$name"
+            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          done
+      - name: Build and package
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $name = "correctsound-${{ matrix.target }}"
+          cargo build --profile dist --locked --features window --target ${{ matrix.list }}
+          $name = "correctsound-${{ matrix.list }}"
           New-Item -ItemType Directory $name | Out-Null
-          Copy-Item "target/${{ matrix.target }}/dist/correctsound.exe", README.md, LICENSE $name
+          Copy-Item "target/${{ matrix.list }}/dist/correctsound.exe", README.md, LICENSE $name
           Compress-Archive $name "$name.zip"
           $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $name.zip" | Out-File -Encoding ascii -NoNewline "$name.zip.sha256"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
-          path: correctsound-${{ matrix.target }}.*
+          name: ${{ matrix.name }}
+          path: |
+            correctsound-*.tar.gz*
+            correctsound-*.zip*
 
   release:
     needs: build

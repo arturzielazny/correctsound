@@ -41,7 +41,7 @@ and the output, and on later runs it is one Enter. On the
 way, `p` opens live placement for room treatment, `r` your room seen from above, `w` the bass
 decay, `c` curiosities about your room, `i` how it works. `Esc` goes back, `q` quits, and
 everything the app changes is put back when it exits. On the compare step you compare three
-zero-latency correction methods (Gentle PEQ, Two-Regime PEQ and Min-phase FIR), switch target
+zero-latency correction methods (Balanced PEQ, Deep-Mode PEQ and High-Res FIR), switch target
 presets (`p`), listen live (`l`), verify with the sweeps played through EasyEffects (`v` or `b`
 for all three), install one or more presets (`a`), and keep them or roll EasyEffects back to how
 it was (`u`).

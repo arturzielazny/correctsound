@@ -353,7 +353,7 @@ fn full_wizard_on_simulator() {
         app.compare.designs.len(),
         correctsound::eq::CorrectionMethod::ALL.len()
     );
-    // Highlight Gentle PEQ (`1`) to verify PEQ filter count and CV auto-selection.
+    // Highlight Balanced PEQ (`1`) to verify PEQ filter count and CV auto-selection.
     press(&mut app, KeyCode::Char('1'));
     let design = app.design.clone().expect("designed");
     assert!(!design.channels[0].filters.is_empty());
@@ -564,7 +564,7 @@ fn full_wizard_on_simulator() {
             .is_some()
     };
     assert!(!sim_eq(&app));
-    // Highlight Gentle PEQ (`1`) so APO left.txt is written, then install (`a`) and verify (`v`).
+    // Highlight Balanced PEQ (`1`) so APO left.txt is written, then install (`a`) and verify (`v`).
     press(&mut app, KeyCode::Char('1'));
     press(&mut app, KeyCode::Char('a'));
     assert!(app.compare.applied().is_some(), "{:?}", app.compare.error);

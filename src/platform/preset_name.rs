@@ -1,7 +1,7 @@
 //! The names CorrectSound gives the presets it writes into an EQ host, the same on every
 //! platform.
 //!
-//! An installed preset is called `CS-07-261202-04-MinPhaseFIR-Natural`: the install's number,
+//! An installed preset is called `CS-07-261202-03-HighResFIR-Natural`: the install's number,
 //! the date (YYMMDD), the method's row in the app, then the method and the tuning. The host
 //! lists installs in the order they were made, and the methods of one install in the app's
 //! order. Listening, verifying and exporting write `CS-Listen-…`, `CS-Verify-…` and
@@ -38,7 +38,7 @@ pub struct ParsedName {
     pub origin: PresetOrigin,
     pub install_number: Option<u32>,
     pub date: Option<NaiveDate>,
-    /// Human-readable method and target summary (e.g. `"Mixed-phase FIR · Natural"`).
+    /// Human-readable method and target summary (e.g. `"High-Res FIR · Natural"`).
     pub label: Option<String>,
 }
 
@@ -135,6 +135,9 @@ fn humanize_tag(tag: &str) -> Option<String> {
     }
     let (method_raw, rest) = trimmed.split_once('-').unwrap_or((trimmed, ""));
     let method = match method_raw {
+        "BalancedPEQ" => "Balanced PEQ",
+        "DeepModePEQ" => "Deep-Mode PEQ",
+        "HighResFIR" => "High-Res FIR",
         "GentlePEQ" => "Gentle PEQ",
         "TightPEQ" => "Tight PEQ",
         "TwoRegimePEQ" => "Two-Regime PEQ",
@@ -151,7 +154,7 @@ fn humanize_tag(tag: &str) -> Option<String> {
 }
 
 /// The name of an installed preset: install `number`, `date`, the method's `row` in the app
-/// (1 for the first method) and `tag`, the method and tuning (`MinPhaseFIR-Natural`).
+/// (1 for the first method) and `tag`, the method and tuning (`HighResFIR-Natural`).
 #[must_use]
 pub fn installed(number: u32, date: NaiveDate, row: usize, tag: &str) -> String {
     format!(
@@ -160,19 +163,19 @@ pub fn installed(number: u32, date: NaiveDate, row: usize, tag: &str) -> String 
     )
 }
 
-/// The preset loaded while listening to `row` of the app (0 for no EQ): `CS-Listen-01-GentlePEQ`.
+/// The preset loaded while listening to `row` of the app (0 for no EQ): `CS-Listen-01-BalancedPEQ`.
 #[must_use]
 pub fn listen(row: usize, tag: &str) -> String {
     format!("{PREFIX}-Listen-{row:02}-{tag}")
 }
 
-/// The preset loaded while verifying the method in `row`: `CS-Verify-04-MinPhaseFIR`.
+/// The preset loaded while verifying the method in `row`: `CS-Verify-03-HighResFIR`.
 #[must_use]
 pub fn verify(row: usize, tag: &str) -> String {
     format!("{PREFIX}-Verify-{row:02}-{tag}")
 }
 
-/// The preset exporting writes for the method in `row`: `CS-Compare-01-GentlePEQ-Natural`.
+/// The preset exporting writes for the method in `row`: `CS-Compare-01-BalancedPEQ-Natural`.
 #[must_use]
 pub fn compare(row: usize, tag: &str) -> String {
     format!("{PREFIX}-Compare-{row:02}-{tag}")

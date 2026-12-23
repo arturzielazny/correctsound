@@ -787,7 +787,7 @@ fn status_line(app: &App) -> Line<'static> {
 }
 
 /// The presets `a` would install, the one it loads first (and, with more than one, sets to
-/// load automatically): "CS-07-…-02-TwoRegimePEQ-Natural (autoload) + CS-07-…-01-GentlePEQ-Natural".
+/// load automatically): "CS-07-…-02-DeepModePEQ-Natural (autoload) + CS-07-…-01-BalancedPEQ-Natural".
 fn install_list(names: &[(CorrectionMethod, String)]) -> String {
     match names {
         [] => String::new(),

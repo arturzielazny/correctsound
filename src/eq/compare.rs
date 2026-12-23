@@ -378,7 +378,7 @@ fn design_detail(design: &Design) -> String {
 /// Scores a live verification measurement recorded through the EQ host for `method`.
 ///
 /// All methods are scored on the same 500 ms room response (`verified_resp[c].fit`) as a common
-/// yardstick; methods targeting FDW direct sound above 350 Hz (Two-Regime and FIR) intentionally
+/// yardstick; methods targeting FDW direct sound above 350 Hz (Deep-Mode PEQ and High-Res FIR) intentionally
 /// leave late room reflections above 350 Hz uncorrected.
 #[must_use]
 pub fn evaluate_verified(
@@ -535,7 +535,7 @@ pub fn summary_text(raw: &MethodScore, scores: &[MethodScore]) -> String {
     let _ = writeln!(
         s,
         "\nColumns: RMS L/R = full-band RMS vs target (all methods scored on the same 500 ms room\n\
-         response as a common yardstick; Two-Regime and FIR intentionally target FDW direct sound\n\
+         response as a common yardstick; Deep-Mode PEQ and High-Res FIR intentionally target FDW direct sound\n\
          above 350 Hz); Bass L/R = 60–250 Hz RMS; Peak L/R = worst positive peak in 30–300 Hz;\n\
          Pred L/R = measured vs predicted shape RMS; Decay L/R = worst 30–200 Hz fade time (20 dB\n\
          drop); Mono L+R = measured 60–150 Hz simultaneous L+R summation gain (median/min dB vs\n\
@@ -797,15 +797,15 @@ mod tests {
                 detail: String::new(),
             };
         let scores = vec![
-            make("Classic", true, 6.0, 4.5, 50.0, 0.0),
-            make("Min-phase FIR", true, 2.0, 3.0, 35.0, 0.0),
+            make("Balanced PEQ", true, 6.0, 4.5, 50.0, 0.0),
+            make("High-Res FIR", true, 2.0, 3.0, 35.0, 0.0),
             make("Mixed-phase FIR", true, 2.0, 3.0, 18.0, 42.7),
         ];
         assert_eq!(pick_winners(&scores), (Some(2), Some(1)));
         // Before verification, recommendation prefers the best 0 ms method over 43 ms FIR.
         let predicted = vec![
-            make("Classic", false, 6.0, 4.5, 0.0, 0.0),
-            make("Min-phase FIR", false, 2.0, 3.0, 0.0, 0.0),
+            make("Balanced PEQ", false, 6.0, 4.5, 0.0, 0.0),
+            make("High-Res FIR", false, 2.0, 3.0, 0.0, 0.0),
             make("Mixed-phase FIR", false, 1.8, 2.8, 0.0, 42.7),
         ];
         let (rec_idx, rec_text) = recommendation(&predicted).expect("recommendation");

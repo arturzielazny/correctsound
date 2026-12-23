@@ -41,9 +41,9 @@ impl CorrectionMethod {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Classic => "Gentle PEQ",
-            Self::TwoRegimePeq => "Two-Regime PEQ",
-            Self::MinPhaseFir => "Min-phase FIR",
+            Self::Classic => "Balanced PEQ",
+            Self::TwoRegimePeq => "Deep-Mode PEQ",
+            Self::MinPhaseFir => "High-Res FIR",
         }
     }
 
@@ -51,18 +51,19 @@ impl CorrectionMethod {
     #[must_use]
     pub const fn slug(self) -> &'static str {
         match self {
-            Self::Classic => "gentle-peq",
-            Self::TwoRegimePeq => "two-regime",
-            Self::MinPhaseFir => "min-fir",
+            Self::Classic => "balanced-peq",
+            Self::TwoRegimePeq => "deep-mode-peq",
+            Self::MinPhaseFir => "high-res-fir",
         }
     }
 
-    /// Earlier slug accepted when reloading saved captures from older sessions.
+    /// Earlier slugs accepted when reloading saved captures from older sessions.
     #[must_use]
-    pub const fn legacy_slug(self) -> Option<&'static str> {
+    pub const fn legacy_slugs(self) -> &'static [&'static str] {
         match self {
-            Self::Classic => Some("classic"),
-            _ => None,
+            Self::Classic => &["gentle-peq", "classic"],
+            Self::TwoRegimePeq => &["two-regime", "tight-peq"],
+            Self::MinPhaseFir => &["min-fir", "mixed-fir"],
         }
     }
 
@@ -70,9 +71,9 @@ impl CorrectionMethod {
     #[must_use]
     pub const fn preset_tag(self) -> &'static str {
         match self {
-            Self::Classic => "GentlePEQ",
-            Self::TwoRegimePeq => "TwoRegimePEQ",
-            Self::MinPhaseFir => "MinPhaseFIR",
+            Self::Classic => "BalancedPEQ",
+            Self::TwoRegimePeq => "DeepModePEQ",
+            Self::MinPhaseFir => "HighResFIR",
         }
     }
 
@@ -80,12 +81,14 @@ impl CorrectionMethod {
     #[must_use]
     pub const fn summary(self) -> &'static str {
         match self {
-            Self::Classic => "Mild peaking-bell PEQ (Q ≤ 10, cuts to −12 dB, up to 16 bands).",
+            Self::Classic => {
+                "Cross-validated peaking-bell PEQ (Q ≤ 10, cuts to −12 dB, up to 16 bands)."
+            }
             Self::TwoRegimePeq => {
-                "1.05 s bass + FDW direct sound, shared treble shelf, min-phase dip mask & bass all-pass."
+                "Deep bass-mode cuts (to −28 dB, Q ≤ 20) + direct-sound treble, dip guard & bass all-pass."
             }
             Self::MinPhaseFir => {
-                "16,384-tap minimum-phase FIR (0 ms latency, zero pre-ringing, modal damping)."
+                "16,384-tap zero-delay FIR convolution filter (2.9 Hz bass resolution, zero pre-ringing)."
             }
         }
     }
@@ -122,8 +125,15 @@ impl FromStr for CorrectionMethod {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let norm = s.trim().to_ascii_lowercase().replace('_', "-");
-        if matches!(norm.as_str(), "classic" | "gentle") {
-            return Ok(Self::Classic);
+        match norm.as_str() {
+            "balanced" | "gentle-peq" | "gentle" | "classic" => return Ok(Self::Classic),
+            "deep-mode" | "two-regime" | "two-regime-peq" | "tight-peq" => {
+                return Ok(Self::TwoRegimePeq);
+            }
+            "high-res" | "min-fir" | "min-phase-fir" | "mixed-fir" => {
+                return Ok(Self::MinPhaseFir);
+            }
+            _ => {}
         }
         for &m in Self::ALL {
             if m.slug() == norm {
@@ -178,14 +188,24 @@ mod tests {
                 m.preset_tag()
             );
         }
-        assert_eq!(
-            "classic".parse::<CorrectionMethod>().expect("legacy alias"),
-            CorrectionMethod::Classic
-        );
-        assert_eq!(
-            "gentle".parse::<CorrectionMethod>().expect("short alias"),
-            CorrectionMethod::Classic
-        );
+        for alias in ["balanced", "gentle-peq", "gentle", "classic"] {
+            assert_eq!(
+                alias.parse::<CorrectionMethod>().expect(alias),
+                CorrectionMethod::Classic
+            );
+        }
+        for alias in ["deep-mode", "two-regime", "two-regime-peq", "tight-peq"] {
+            assert_eq!(
+                alias.parse::<CorrectionMethod>().expect(alias),
+                CorrectionMethod::TwoRegimePeq
+            );
+        }
+        for alias in ["high-res", "min-fir", "min-phase-fir", "mixed-fir"] {
+            assert_eq!(
+                alias.parse::<CorrectionMethod>().expect(alias),
+                CorrectionMethod::MinPhaseFir
+            );
+        }
         assert!("does-not-exist".parse::<CorrectionMethod>().is_err());
     }
 

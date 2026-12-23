@@ -129,8 +129,8 @@ enum Command {
         /// Filters per channel, 1–20 (default: chosen per channel).
         #[arg(long)]
         filters: Option<usize>,
-        /// Correction algorithm (default: gentle-peq).
-        #[arg(long, default_value = "gentle-peq")]
+        /// Correction algorithm (default: balanced-peq).
+        #[arg(long, default_value = "balanced-peq")]
         method: correctsound::eq::CorrectionMethod,
     },
 }

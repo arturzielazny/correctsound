@@ -18,7 +18,7 @@ pub struct PresetRecord {
     pub sink_name: String,
     /// Human-readable output device description (`Device::description`).
     pub sink_description: String,
-    /// Correction method label (e.g. `"Mixed-phase FIR"`), when known.
+    /// Correction method label (e.g. `"High-Res FIR"`), when known.
     #[serde(default)]
     pub method: Option<String>,
     /// Target preset and tuning tag (e.g. `"Natural"`), when known.
@@ -159,7 +159,20 @@ mod tests {
 
     #[test]
     fn parses_new_and_legacy_preset_names() {
-        let cs = preset_name::parse_info("CS-07-261202-04-MinPhaseFIR-Natural").expect("CS");
+        let current = preset_name::parse_info("CS-07-261202-03-HighResFIR-Natural").expect("CS");
+        assert_eq!(current.origin, PresetOrigin::Installed);
+        assert_eq!(current.install_number, Some(7));
+        assert_eq!(current.date, NaiveDate::from_ymd_opt(2026, 12, 2));
+        assert_eq!(current.label.as_deref(), Some("High-Res FIR · Natural"));
+
+        let deep = preset_name::parse_info("CS-08-261223-02-DeepModePEQ-Studio").expect("deep");
+        assert_eq!(deep.label.as_deref(), Some("Deep-Mode PEQ · Studio"));
+
+        let bal = preset_name::parse_info("CS-Compare-01-BalancedPEQ-Warm").expect("balanced");
+        assert_eq!(bal.origin, PresetOrigin::Compare);
+        assert_eq!(bal.label.as_deref(), Some("Balanced PEQ · Warm"));
+
+        let cs = preset_name::parse_info("CS-07-261202-04-MinPhaseFIR-Natural").expect("legacy CS");
         assert_eq!(cs.origin, PresetOrigin::Installed);
         assert_eq!(cs.install_number, Some(7));
         assert_eq!(cs.date, NaiveDate::from_ymd_opt(2026, 12, 2));

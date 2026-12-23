@@ -1344,7 +1344,7 @@ impl App {
     }
 
     /// The presets `a` would install now, the one it loads first: each method with its
-    /// preset's name, `CS-07-261202-04-MinPhaseFIR-Natural`. Empty on Raw with nothing checked.
+    /// preset's name, `CS-07-261202-03-HighResFIR-Natural`. Empty on Raw with nothing checked.
     #[must_use]
     pub fn install_names(&self) -> Vec<(CorrectionMethod, String)> {
         let Some((number, date)) = self.compare.next_preset else {
@@ -1692,10 +1692,11 @@ impl App {
                 {
                     return Some((m, slug));
                 }
-                let legacy_slug = m.legacy_slug()?;
-                (names.contains(&format!("verify-{legacy_slug}-left-capture.wav"))
-                    && names.contains(&format!("verify-{legacy_slug}-right-capture.wav")))
-                .then_some((m, legacy_slug))
+                m.legacy_slugs().iter().copied().find_map(|legacy_slug| {
+                    (names.contains(&format!("verify-{legacy_slug}-left-capture.wav"))
+                        && names.contains(&format!("verify-{legacy_slug}-right-capture.wav")))
+                    .then_some((m, legacy_slug))
+                })
             })
             .collect();
         if available.is_empty() {
@@ -1867,7 +1868,7 @@ impl App {
 }
 
 /// What deleting the unused presets did (or, with nothing to delete, found), for the user:
-/// "Deleted 28 presets and 12 FIR filter files from EasyEffects. CS-07-261202-04-MinPhaseFIR-Natural
+/// "Deleted 28 presets and 12 FIR filter files from EasyEffects. CS-07-261202-03-HighResFIR-Natural
 /// stays: it is still in use."
 fn deleted_presets_message(done: &PresetCleanup, host: &str) -> String {
     let presets = count(done.deleted.len(), "preset", "presets");

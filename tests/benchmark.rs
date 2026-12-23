@@ -80,7 +80,7 @@ fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
         "CoSo-003-01112026",
         "CoSo-Bench-classic",
         "CS-03-261201-01-GentlePEQ-Natural",
-        "CS-Compare-01-GentlePEQ-Natural",
+        "CS-Compare-01-BalancedPEQ-Natural",
     ];
     let users = ["Music", "CS-Rock"];
     app.sim_state()
@@ -186,7 +186,7 @@ fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
         assert!(
             st.saved_presets
                 .iter()
-                .any(|(name, _)| name == "CS-Compare-01-GentlePEQ-Natural"),
+                .any(|(name, _)| name == "CS-Compare-01-BalancedPEQ-Natural"),
             "expected descriptive exported preset name, got {:?}",
             st.saved_presets
                 .iter()
@@ -197,7 +197,7 @@ fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
     }
 
     // Verify just ONE highlighted method (`v`) first: upgrades only that row!
-    press(&mut app, KeyCode::Char('1')); // Gentle PEQ
+    press(&mut app, KeyCode::Char('1')); // Balanced PEQ
     assert_eq!(
         app.compare.highlighted_method(),
         Some(CorrectionMethod::Classic)
@@ -349,8 +349,8 @@ fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
     let (number, date) = app.compare.next_preset.expect("next preset number");
     assert_eq!(number, 4);
     let date = date.format("%y%m%d");
-    let two_regime = format!("CS-04-{date}-02-TwoRegimePEQ-Natural");
-    let gentle = format!("CS-04-{date}-01-GentlePEQ-Natural");
+    let two_regime = format!("CS-04-{date}-02-DeepModePEQ-Natural");
+    let gentle = format!("CS-04-{date}-01-BalancedPEQ-Natural");
     let picked = format!("a installs {two_regime} (autoload) + {gentle}");
     let screen = render_size(&app, 200, 44);
     assert!(screen.contains(&picked), "{screen}");
@@ -387,7 +387,7 @@ fn unified_compare_flow_predicts_verifies_auditions_exports_and_installs() {
     let screen = render_size(&app, 200, 44);
     assert!(
         screen.contains(&format!(
-            "a installs CS-05-{date}-01-GentlePEQ-Natural instead"
+            "a installs CS-05-{date}-01-BalancedPEQ-Natural instead"
         )),
         "{screen}"
     );

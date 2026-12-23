@@ -137,7 +137,7 @@ pub struct FitLimits {
     pub guard_merge_gain: bool,
 }
 
-/// Gentle PEQ limits (used by [`super::CorrectionMethod::Classic`]), including paired
+/// Balanced PEQ limits (used by [`super::CorrectionMethod::Classic`]), including paired
 /// cross-validation and merge-gain clipping protection.
 pub const CLASSIC_LIMITS: FitLimits = FitLimits {
     gain_min: GAIN_MIN,
